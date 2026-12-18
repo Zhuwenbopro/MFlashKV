@@ -1,0 +1,14 @@
+/build/
+**/mf_site.h
+**/hycu_peer.h
+*.symvers
+*.ko
+*.o
+*.mod
+*.mod.c
+*.order
+.*.cmd
+.tmp_versions/
+*.bin
+*.log
+ABORT

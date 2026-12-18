@@ -1,0 +1,60 @@
+# MFlashKV · 海光 HCU 每 64 条提交一次 NVMe READ
+
+这个实验让海光 HCU 在一个 64-lane wave 内生成 4 KiB 读命令，**每验完 64 条 SQE 就更新一次 SQ 门铃**。SSD 可以先读取已提交的段，同时 HCU 准备下一段。整批完成项校验通过后，HCU 只更新一次 CQ 门铃。下文用 P64 表示这条路径。
+
+这是受控环境中的单队列原型，独立于上游 MFlashKV。当前范围为本地 SSD 到 HBM，只支持 READ、NSID 1、512 B 逻辑块和 4 KiB 页。未接入推理服务或远端 RDMA。
+
+## 不接管 SSD 的验证
+
+Linux x86-64 上使用支持 C++20 的 g++、GNU Make、Bash 和 coreutils。默认目标只在进程内存里运行，先用 `-O3`，再用 ASan 和 UBSan。
+
+```sh
+make test
+```
+
+[CPU 测试](tests/test_wave.cpp) 直接包含同一份设备代码，用 64 个线程模拟 wave。它记录每次门铃写入，覆盖 SQ/CQ 和 CID 回绕、乱序完成、缺口、重复 CID、超时、分段中止和数据损坏。[逐位测试](tests/test_words.cpp) 检查 SQE 回读映射。每批成功时应看到下列计数。
+
+| 每批请求数 | SQ 门铃次数 | CQ 门铃次数 |
+| ---: | ---: | ---: |
+| 128 | 2 | 1 |
+| 256 | 4 | 1 |
+| 512 | 8 | 1 |
+| 1024 | 16 | 1 |
+
+有海光 DTK 和空闲 gfx938 卡时可另行编译并运行 HIP 模拟。模拟器使用主机内存模拟控制器和门铃，默认构建不接受 `--read`。它保留整批提交和每 32 条提交两组对照。两类模拟都不能验证 PCIe 排序、真实 DMA 或 SSD 时延。
+
+```sh
+make sim
+./build/p64-sim --simulate
+```
+
+## 读路径
+
+1. **CPU 建队列。** [实验驱动](driver/mf33ro.c) 负责控制器管理命令，固定主机内存中的 SQ 和 CQ，深度均为 2048。通过 KFD peer 接口取得连续 HBM 映射。数据 PRP1 使用 SSD 可访问的 DMA 地址。
+2. **HCU 提交。** [`issue<64>` 和 `submit_series`](src/p64.hpp) 每段生成 64 个 READ SQE。[16 个 lane 协作回读一条 SQE](src/verify_lane.hpp)，逐个比较全部 16 个 DWORD。该段通过校验后，lane 0 使用系统范围的 fence 与 release store 更新 QID 1 的 SQ tail。
+3. **SSD 传输。** 控制器从主机内存取命令，按 PRP1 把载荷直接 DMA 到 HBM，向主机内存写 CQE。HCU 在准备后续段时非阻塞探测先前的完成项，保留连续完成前缀计数，不提前回收。
+4. **HCU 回收。** [`finish_wave`](src/cq_finish.hpp) 以 64 项为一组重新检查全部 CQE。它验证 phase、状态、QID、CID 唯一性和 SQHD，并等待缺失的前序项。全部通过后才写 CQ head，再比对载荷。数据错误会阻止下一批提交。
+5. **主机复核。** [HIP 程序](src/bench.hip) 校验记录、队列镜像、目标页和保护区。控制器停止并确认 DMA 静止后才能释放映射。
+
+**实盘代码仅供隔离实验。** 只读约束依赖受信任的程序，映射的门铃页本身没有只读隔离能力。仓库不提供自动解绑、装载模块或接管设备的脚本。可选构建要求单独提供本机配置和匹配的厂商接口，详见[实验环境与安全边界](docs/lab.md)。
+
+## 历史实盘结果
+
+下表为同一组非连续 4 KiB 读取的**整批就绪时间 P50**，单位 µs。每组 3 轮，每轮预热 8 批、计入 64 批。起点为 HCU 发令，HCU 直控计到 CQ 回收，CPU 代理计到完成通知对 HCU 可见。两者均不含逐页验数。
+
+| 每批请求数 | CPU 代理 | HCU 整批一次 | HCU 每 64 条 | P64 相对 CPU 降幅 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 127.68 | 142.56 | 120.08 | 5.95% |
+| 256 | 206.48 | 252.40 | 182.96 | 11.39% |
+| 512 | 356.88 | 456.24 | 299.20 | 16.16% |
+| 1024 | 640.08 | 862.08 | 527.60 | 17.57% |
+
+QD1024 时，首段在 27.20 µs 提交，最后一段在 452.80 µs 提交，最后一次提交前已观察到 840 条连续完成项，均为中位数。QD128 时每 32 条提交的中位数更低，为 116.80 µs。
+
+**QD512 有长尾。** 独立复测每条路径各 4096 批，P64 的 P50 / P99 为 299.04 / 926.56 µs，CPU 为 354.88 / 443.36 µs。P64 有 91 批达到 500 µs，集中在前两轮。延迟主要增加在最后一次提交之后，原因尚未确定。
+
+历史测试使用 gfx938，核心 1350 MHz，HBM 875 MHz，固定 8 MiB 读窗口。QD 表示每批请求总数，CPU 原生 NVMe 代理分时运行，四档实际软件在途峰值中位数为 55、60、62、62。结果受缓存、时序和环境影响。此仓库保留 P64 实盘路径，未打包 CPU 代理或原始实验数据。
+
+## 来源
+
+门铃同步参考 [MiniMax-AI/MFlashKV #33](https://github.com/MiniMax-AI/MFlashKV/pull/33) 的 [HIP 本地路径](https://github.com/MiniMax-AI/MFlashKV/blob/17bd23b8befd3586bbf8b7a6d8e31025bae010f8/src/hip/local.hpp)。控制器初始化改编自同一版本的 [mflashkv_target.c](https://github.com/MiniMax-AI/MFlashKV/blob/17bd23b8befd3586bbf8b7a6d8e31025bae010f8/target/mflashkv_target.c)，保留[上游 MIT 声明](LICENSES/MiniMax-AI-MIT.txt)。内核模块按源文件中的 [GPL-2.0](LICENSES/GPL-2.0.txt) 标识提供。
