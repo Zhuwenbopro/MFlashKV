@@ -1,7 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Adapted from MiniMax-AI/MFlashKV target/mflashkv_target.c at 17bd23b.
  * Copyright (c) 2026 MiniMax-AI. See LICENSES/MiniMax-AI-MIT.txt.
- * Single QID, round robin only. CPU submits admin commands only. */
+ * One or two queue pairs, round robin only. CPU submits admin commands only. */
+#define DEPTH 16
+static DEFINE_MUTEX(target_lock);
+struct kt_target {
+    struct pci_dev* ssd;
+    void __iomem* bar;
+    void* admin;
+    dma_addr_t admin_dma, sq_dma, cq_dma;
+    u16 atail, ahead, acid;
+    u8 aphase;
+    bool admin_desynced, enabled, claimed, running, held;
+    u32 admin_result;
+    struct {
+        u32 db_stride, qid, depth, lba_bytes;
+        u64 ns_blocks;
+    } ep;
+};
+
 static int wait_ready(struct kt_target* t, bool on) {
     u32 s;
     return readl_poll_timeout(t->bar + NVME_REG_CSTS, s, s != ~0U && !!(s & NVME_CSTS_RDY) == on, 1000,
@@ -43,7 +60,7 @@ static int admin_submit(struct kt_target* t, struct nvme_command* cmd) {
     writel(t->ahead, t->bar + NVME_REG_DBS + t->ep.db_stride);
     return (status >> 1) ? -EIO : 0;
 }
-static int create_io_queues(struct kt_target* q) {
+static int create_io_queues(struct kt_target* controller, struct kt_target* q) {
     struct nvme_command cmd = {};
     int ret;
     cmd.create_cq.opcode = nvme_admin_create_cq;
@@ -51,7 +68,7 @@ static int create_io_queues(struct kt_target* q) {
     cmd.create_cq.cqid = cpu_to_le16(q->ep.qid);
     cmd.create_cq.qsize = cpu_to_le16(q->ep.depth - 1);
     cmd.create_cq.cq_flags = cpu_to_le16(NVME_QUEUE_PHYS_CONTIG);
-    ret = admin_submit(q, &cmd);
+    ret = admin_submit(controller, &cmd);
     if (ret)
         return ret;
     memset(&cmd, 0, sizeof(cmd));
@@ -62,9 +79,9 @@ static int create_io_queues(struct kt_target* q) {
     cmd.create_sq.qsize = cpu_to_le16(q->ep.depth - 1);
     cmd.create_sq.sq_flags = cpu_to_le16(NVME_QUEUE_PHYS_CONTIG);
     /* On failure the controller may still own the CQ: STOP must precede unmap. */
-    return admin_submit(q, &cmd);
+    return admin_submit(controller, &cmd);
 }
-static int nvme_start(struct kt_target* t) {
+static int nvme_start(struct kt_target* t, u32 pairs) {
     unsigned int fmt;
     struct nvme_command cmd = {};
     struct nvme_id_ctrl* ctrl;
@@ -73,6 +90,8 @@ static int nvme_start(struct kt_target* t) {
     u64 cap;
     int ret;
     lockdep_assert_held(&target_lock);
+    if (pairs < 1 || pairs > 2)
+        return -EINVAL;
     t->ssd = lab_device(MF_LAB_PCI);
     if (!t->ssd)
         return -ENODEV;
@@ -148,13 +167,16 @@ static int nvme_start(struct kt_target* t) {
     t->ep.ns_blocks = le64_to_cpu(ns->nsze);
     if (t->ep.ns_blocks != MF_NS_BLOCKS || t->ep.lba_bytes != 512)
         return -EINVAL;
-    /* One SQ and one CQ. Both count fields in CDW11 are zero based. */
+    /* Both count fields in CDW11 are zero based. */
     memset(&cmd, 0, sizeof(cmd));
     cmd.features.opcode = nvme_admin_set_features;
     cmd.features.fid = cpu_to_le32(NVME_FEAT_NUM_QUEUES);
+    cmd.features.dword11 = cpu_to_le32((pairs - 1) | ((pairs - 1) << 16));
     ret = admin_submit(t, &cmd);
     if (ret)
         return ret;
+    if ((t->admin_result & 65535) < pairs - 1 || (t->admin_result >> 16) < pairs - 1)
+        return -ENOSPC;
     t->ep.qid = 1;
     t->ep.depth = RO_QD;
     return 0;

@@ -16,24 +16,8 @@
 #include <hycu_peer.h>
 #include "../include/ro.h"
 #include "nvme_compat.h"
-#define DEPTH 16
-static DEFINE_MUTEX(target_lock);
-struct kt_target {
-    struct pci_dev* ssd;
-    void __iomem* bar;
-    void* admin;
-    dma_addr_t admin_dma, sq_dma, cq_dma;
-    u16 atail, ahead, acid;
-    u8 aphase;
-    bool admin_desynced, enabled, claimed, running, held;
-    u32 admin_result;
-    struct {
-        u32 db_stride, qid, depth, lba_bytes;
-        u64 ns_blocks;
-    } ep;
-};
-static struct kt_target target;
 #include "controller.inc"
+static struct kt_target target;
 
 static const u64 blocks[NREADS] = RO_LBAS;
 static struct page* pg[NPAGES];
@@ -181,7 +165,7 @@ static int setup(struct kt_target* t, struct ro_setup* s) {
         if (memchr_inv(page_address(pg[i]), 0, PAGE_SIZE))
             return -EINVAL;
     }
-    ret = nvme_start(t);
+    ret = nvme_start(t, 1);
     if (ret)
         return ret;
     for (i = 0; i < NPAGES; i++) {
@@ -239,7 +223,7 @@ static int arm_reads(struct kt_target* t) {
     /* Templates checked. Only the trusted READ kernel may use this queue. */
     memset(sq, 0, PAGE_SIZE);
     dma_wmb();
-    return create_io_queues(t);
+    return create_io_queues(t, t);
 }
 
 static int stop_controller(struct kt_target* t) {
