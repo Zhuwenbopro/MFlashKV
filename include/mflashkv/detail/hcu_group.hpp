@@ -8,6 +8,10 @@
 namespace mflashkv::hcu::detail {
 struct Scratch {
     uint32_t seen[(kDepth + 31) / 32];
+#if HCU_DIRECT
+    uint32_t targets[(MFH_BLOCKS + 31) / 32];
+    uint64_t completion[kDepth];
+#endif
     uint32_t flag, prefix;
 };
 
@@ -74,6 +78,8 @@ HCU_INLINE uint64_t acquire_cqe(const nvme::Completion& c) {
 #if defined(__HIP__)
     return __hip_atomic_load(reinterpret_cast<const uint64_t*>(&c) + 1,
                              __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#elif HCU_DIRECT
+    return __atomic_load_n(reinterpret_cast<const uint64_t*>(&c) + 1, __ATOMIC_ACQUIRE);
 #else
     uint64_t word;
     __builtin_memcpy(&word, &c.sq_head, sizeof(word));

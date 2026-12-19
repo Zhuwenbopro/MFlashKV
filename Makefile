@@ -43,6 +43,8 @@ rw-lab: check-site
 HCU_HEADERS := $(wildcard include/mflashkv/*.hpp include/mflashkv/detail/*.hpp)
 hcu-test:
 	bash tests/hcu_check.sh
+	bash tests/hcu_abi_check.sh
+	bash tests/hcu_session_check.sh
 
 hcu-lib: build/libhcu_local.a
 hcu-graph: build/hcu-local-graph
@@ -63,3 +65,24 @@ build/hcu-local-graph: tests/hcu_local_graph.hip build/libhcu_local.a
 build/hcu-local-graph-debug: tests/hcu_local_graph.hip build/libhcu_local-debug.a
 build/hcu-local-graph build/hcu-local-graph-debug:
 	$(HIPCC) $(HIPFLAGS) -Iinclude -DHCU_SQE_CHECK=$(HCU_CHECK) -x hip $< -x none $(word 2,$^) -o $@
+
+# Stage 5.1 builds only. Always rebuild the direct library so switching a private
+# site profile cannot reuse stale allowlists. There is no run or install target.
+.PHONY: hcu-direct hcu-direct-lib hcu-module
+hcu-direct: hcu-direct-lib hcu-module
+
+hcu-module: check-site
+	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/hcu/driver" MF_SITE_DIR="$(MF_SITE_DIR)" modules
+
+HCU_DIRECT_FLAGS = $(HIPFLAGS) -fPIC -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 -DHCU_DIRECT=1
+hcu-direct-lib: check-site
+	mkdir -p build/direct
+	set -eu; for mode in 0 1; do \
+		suffix=""; if [ "$$mode" = 1 ]; then suffix=-debug; fi; \
+		for unit in hcu_local hcu_session; do \
+			$(HIPCC) -x hip $(HCU_DIRECT_FLAGS) -DHCU_SQE_CHECK=$$mode \
+				-c src/$$unit.hip -o build/direct/$$unit$$suffix.o; \
+		done; \
+		$(HIPCC) $(HIPFLAGS) -shared -Wl,--no-undefined -o build/direct/libmfhcu$$suffix.so \
+			build/direct/hcu_local$$suffix.o build/direct/hcu_session$$suffix.o; \
+	done

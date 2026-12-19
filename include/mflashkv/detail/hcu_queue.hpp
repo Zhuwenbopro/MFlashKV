@@ -2,7 +2,19 @@
 // Shared by the CPU model and the HIP kernels. Scheduling and CQ traversal
 // follow MiniMax-AI/MFlashKV HIP #33, src/hip/{batch_kernels.hip,local.hpp}.
 #include "hcu_group.hpp"
+namespace mflashkv::hcu::detail {
+struct QueueView {
+    nvme::Command* sq;
+    nvme::Completion* cq;
+    uint8_t (*slots)[kBlockBytes];
+    uint32_t *sq_db, *cq_db;
+};
+} // namespace mflashkv::hcu::detail
+#if HCU_DIRECT
+#include "hcu_direct.hpp"
+#else
 #include "hcu_sim.hpp"
+#endif
 
 namespace mflashkv::hcu::detail {
 HCU_INLINE void fail(Link& q, Group g, Fault why) {
@@ -20,8 +32,11 @@ HCU_INLINE nvme::Command command(const Link& q, uint32_t first, uint32_t i, bool
     if (!flush) {
         const auto& p = q.pending;
         const bool write = p.op == Operation::Write;
-        nvme::fill_rw(cmd, write ? nvme::kWrite : nvme::kRead, cmd.cid, 1, slot_token(i),
+        nvme::fill_rw(cmd, write ? nvme::kWrite : nvme::kRead, cmd.cid, 1, slot_dma(q, i),
                       p.items[first + i].block_id, kLbas);
+#if HCU_DIRECT
+        cmd.slba += q.grant.lba0;
+#endif
         cmd.control = write && p.policy == WritePolicy::Fua ? nvme::kForceUnitAccess : 0;
     }
     return cmd;
@@ -41,7 +56,7 @@ HCU_INLINE bool mismatch(const nvme::Command& stored, const nvme::Command& expec
 // At most one wave is outstanding. Use a dedicated command (and CID) for Flush.
 HCU_INLINE bool post(Link& q, Group g, uint32_t first, bool flush = false) {
     auto& p = q.pending;
-    auto& s = *q.storage;
+    const auto s = view(q);
     const uint32_t n = flush ? 1 : nvme::wave_size(p.count - first, kDepth);
     const uint32_t start = q.sq_tail;
     if (!flush) {
@@ -63,9 +78,11 @@ HCU_INLINE bool post(Link& q, Group g, uint32_t first, bool flush = false) {
             p.results[first + i] = {IoCode::Pending};
     }
     g.sync();
+#if !HCU_DIRECT
     // Test-only corruption between construction and publication.
     if (q.inject_sqe && !g.rank)
         s.sq[start].slba = uint64_t(q.block_count) * kLbas;
+#endif
 #if HCU_SQE_CHECK
     g.sync();
     bool bad = false;
@@ -90,9 +107,14 @@ HCU_INLINE bool post(Link& q, Group g, uint32_t first, bool flush = false) {
         return false;
     }
 #endif
+#if HCU_DIRECT && defined(__HIP__)
+    // All SQE and payload producers participate before the leader rings MMIO.
+    __threadfence_system();
+    g.sync();
+#endif
     if (!g.rank) {
         const uint32_t tail = nvme::ring_advance(start, n, kDepth);
-        ring(&s.sq_db, tail);
+        ring(s.sq_db, tail);
         p.issued = n;
         p.base_cid = q.next_cid;
         q.next_cid = nvme::advance_cid(uint16_t(q.next_cid), n);
@@ -106,7 +128,9 @@ HCU_INLINE bool post(Link& q, Group g, uint32_t first, bool flush = false) {
             q.stats.reads += n;
     }
     g.sync();
+#if !HCU_DIRECT
     simulate(q, g, start, n, flush);
+#endif
     return true;
 }
 
@@ -116,11 +140,22 @@ HCU_INLINE IoStatus status_of(uint32_t status) {
     return {IoCode::Success};
 }
 
+// For an external producer, validate and consume the same acquired word.
+// A later DMA store must never supply an unchecked CID for the slot copy.
+HCU_INLINE uint64_t completed_word([[maybe_unused]] const QueueView& s,
+                                   [[maybe_unused]] Group g, uint32_t pos) {
+#if HCU_DIRECT
+    return g.scratch->completion[pos];
+#else
+    return acquire_cqe(s.cq[pos]);
+#endif
+}
+
 // Consume a contiguous prefix in CQ order. CID (not the CQ offset) selects the
 // destination of each completion, including across both kinds of ring wrap.
 HCU_INLINE IoStatus drain(Link& q, Group g, uint32_t first, bool flush = false) {
     auto& p = q.pending;
-    auto& s = *q.storage;
+    const auto s = view(q);
     const uint32_t n = p.issued;
     const uint32_t head = q.cq_head, phase = q.cq_phase;
     for (uint32_t i = g.rank; i < (n + 31) / 32; i += g.size)
@@ -138,6 +173,9 @@ HCU_INLINE IoStatus drain(Link& q, Group g, uint32_t first, bool flush = false) 
                 g.minimize(j);
                 break;
             }
+#if HCU_DIRECT
+            g.scratch->completion[pos % kDepth] = word;
+#endif
         }
         g.sync();
         const uint32_t end = g.scratch->prefix;
@@ -152,7 +190,7 @@ HCU_INLINE IoStatus drain(Link& q, Group g, uint32_t first, bool flush = false) 
         empty_polls = 0;
         bool bad = false, errors = false;
         for (uint32_t j = done + g.rank; j < end; j += g.size) {
-            const uint64_t word = acquire_cqe(s.cq[(head + j) % kDepth]);
+            const uint64_t word = completed_word(s, g, (head + j) % kDepth);
             const uint32_t i = nvme::cid_slot(uint16_t(word >> 32), uint16_t(p.base_cid));
             if (uint16_t(word) >= kDepth || uint16_t(word >> 16) != kQid || i >= n) {
                 bad = true;
@@ -171,11 +209,11 @@ HCU_INLINE IoStatus drain(Link& q, Group g, uint32_t first, bool flush = false) 
         // All lanes see the same flush status. Successful reads are copied by
         // one logical 32-thread group per slot, including on wave64.
         if (flush) {
-            result = status_of(uint32_t(acquire_cqe(s.cq[head]) >> 48));
+            result = status_of(uint32_t(completed_word(s, g, head) >> 48));
         } else {
             const uint32_t lanes = g.size == 1 ? 1 : kSubmitThreads;
             for (uint32_t j = done + g.rank / lanes; j < end; j += g.size / lanes) {
-                const uint64_t word = acquire_cqe(s.cq[(head + j) % kDepth]);
+                const uint64_t word = completed_word(s, g, (head + j) % kDepth);
                 const uint32_t i = nvme::cid_slot(uint16_t(word >> 32), uint16_t(p.base_cid));
                 const IoStatus status = status_of(uint32_t(word >> 48));
                 if (status.code == IoCode::Success && p.op == Operation::Read)
@@ -190,16 +228,20 @@ HCU_INLINE IoStatus drain(Link& q, Group g, uint32_t first, bool flush = false) 
     if (!g.rank) {
         q.cq_head = nvme::ring_advance(head, n, kDepth);
         q.cq_phase = phase ^ (head + n >= kDepth);
-        ring(&s.cq_db, q.cq_head);
+        ring(s.cq_db, q.cq_head);
         ++q.stats.cq_doorbells;
     }
     g.sync();
     return result;
 }
 
-// When no link exists there is no fault word to inspect. Clear old successes
-// in the reported extent so a graph replay cannot expose stale data.
+// Never touch an unvalidated direct descriptor. The caller must always supply
+// its live session link. Without a link, even count could point at MMIO.
 HCU_INLINE void reject(const IoBatch& b, Group g) {
+#if HCU_DIRECT
+    if (!b.link)
+        return;
+#endif
     if (b.results && b.requests.count)
         for (uint64_t i = g.rank; i < b.requests.capacity && i < *b.requests.count; i += g.size)
             b.results[i] = {IoCode::TransportError};
@@ -217,7 +259,13 @@ HCU_INLINE void issue(const IoBatch& b, Operation op, Group g) {
         fail(q, g, Fault::Protocol);
         return;
     }
-    if (!r.count || !q.storage || !q.media || !q.block_count || q.block_count > kMaxBlocks ||
+#if HCU_DIRECT
+    if (!descriptors_ok(q, b) || (*r.count && results_alias_page(b, *r.count, g))) {
+        fail(q, g, Fault::InvalidLink);
+        return;
+    }
+#endif
+    if (!r.count || !valid_endpoint(q) || !q.block_count || q.block_count > kMaxBlocks ||
         q.next_cid >= 65535 || q.sq_tail >= kDepth || q.cq_head >= kDepth || q.cq_phase > 1 ||
         q.policy > WritePolicy::BatchFlush || !q.poll_limit || (*r.count && (!r.items || !b.results))) {
         reject(b, g);
@@ -231,6 +279,13 @@ HCU_INLINE void issue(const IoBatch& b, Operation op, Group g) {
     g.sync();
     if (!n || q.fault != Fault::None)
         return;
+#if HCU_DIRECT
+    if (!reserve(q, b, n, op, g)) {
+        reject(b, g);
+        fail(q, g, Fault::Denied);
+        return;
+    }
+#endif
     if (!g.rank)
         q.pending = {r.items, b.results, r.count, n, r.capacity, 0, 0, op, q.policy, true};
     g.sync();
@@ -247,6 +302,12 @@ HCU_INLINE void finish(const IoBatch& b, Operation op, Group g) {
     const auto& p = q.pending;
     if (q.fault != Fault::None)
         return;
+#if HCU_DIRECT
+    if (!descriptors_ok(q, b)) {
+        fail(q, g, Fault::InvalidLink);
+        return;
+    }
+#endif
     if (!p.active && b.requests.count && !*b.requests.count)
         return;
     if (!p.active || p.op != op || p.items != b.requests.items || p.results != b.results ||

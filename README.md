@@ -1,5 +1,7 @@
 # MFlashKV 海光 HCU 本地 NVMe 读写原型
 
+**[5.1 · HCU 直连后端与 Linux 驱动](docs/hcu-direct.md)** 使用相同的四个 I/O 接口，增加单会话授权、QID 2 HBM 队列、KFD peer 映射和门铃页。仅完成离线开发和编译验证。默认构建仍使用内存模拟。实盘独占验证另行安排。
+
 **[HCU 本地 I/O 库 v1 · 无盘开发版](docs/hcu-local.md)** 提供 `read_submit`、`read_wait`、`write_submit` 和 `write_wait`。队列和暂存区各 1024 项，每波最多 1023 条。用 `make hcu-test` 运行 CPU 测试，用 `make hcu-graph hcu-graph-debug` 编译 gfx938 两版无盘测试程序。新版只访问进程内存或 HBM，不依赖下方实盘驱动。
 
 ## 历史实验

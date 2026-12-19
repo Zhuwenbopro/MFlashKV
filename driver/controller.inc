@@ -3,6 +3,9 @@
  * Copyright (c) 2026 MiniMax-AI. See LICENSES/MiniMax-AI-MIT.txt.
  * One or two queue pairs, round robin only. CPU submits admin commands only. */
 #define DEPTH 16
+#ifndef MFLASHKV_IO_DEPTH
+#define MFLASHKV_IO_DEPTH RO_QD
+#endif
 static DEFINE_MUTEX(target_lock);
 struct kt_target {
     struct pci_dev* ssd;
@@ -114,7 +117,7 @@ static int nvme_start(struct kt_target* t, u32 pairs) {
     cap = readq(t->bar + NVME_REG_CAP);
     t->ep.db_stride = 4U << NVME_CAP_STRIDE(cap);
     if (t->ep.db_stride != 4 || pci_resource_len(t->ssd, 0) < 8192 || PAGE_SIZE != 4096 ||
-        NVME_CAP_MPSMIN(cap) || NVME_CAP_MQES(cap) < RO_QD - 1 || !(NVME_CAP_CSS(cap) & 1))
+        NVME_CAP_MPSMIN(cap) || NVME_CAP_MQES(cap) < MFLASHKV_IO_DEPTH - 1 || !(NVME_CAP_CSS(cap) & 1))
         return -EINVAL;
     /* Only operate on a previously detached controller. Quiesce inherited state. */
     __module_get(THIS_MODULE);
@@ -178,6 +181,6 @@ static int nvme_start(struct kt_target* t, u32 pairs) {
     if ((t->admin_result & 65535) < pairs - 1 || (t->admin_result >> 16) < pairs - 1)
         return -ENOSPC;
     t->ep.qid = 1;
-    t->ep.depth = RO_QD;
+    t->ep.depth = MFLASHKV_IO_DEPTH;
     return 0;
 }

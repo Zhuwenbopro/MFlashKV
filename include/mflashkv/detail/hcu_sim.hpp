@@ -7,6 +7,16 @@ inline constexpr uint32_t kLbas = kBlockBytes / 512;
 HCU_INLINE uint64_t slot_token(uint32_t slot) {
     return uint64_t(slot + 1) * kBlockBytes;
 }
+HCU_INLINE uint64_t slot_dma(const Link&, uint32_t slot) {
+    return slot_token(slot);
+}
+HCU_INLINE bool valid_endpoint(const Link& q) {
+    return q.storage && q.media;
+}
+HCU_INLINE QueueView view(Link& q) {
+    auto& s = *q.storage;
+    return {s.sq, s.cq, s.slots, &s.sq_db, &s.cq_db};
+}
 
 HCU_INLINE bool valid_sim_io(const nvme::Command& cmd, const Link& q, uint32_t i) {
     return cmd.nsid == 1 && cmd.cid != 0xffff && cmd.prp1 == slot_token(i) &&

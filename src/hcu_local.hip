@@ -5,6 +5,9 @@
 #include <cerrno>
 
 namespace mflashkv::hcu {
+#if HCU_DIRECT
+inline namespace direct_v1 {
+#endif
 namespace {
 // DTK otherwise assumes a maximum of 256 threads for the 512-thread wait CTA.
 template <bool Finish>
@@ -28,6 +31,11 @@ int enqueue(const IoBatch* batches, uint32_t n, hipStream_t stream) {
         return 0;
     if (!batches)
         return -EINVAL;
+#if HCU_DIRECT
+    // One exclusive QID per live session. Never launch two CTAs on this QID.
+    if (n != 1)
+        return -EINVAL;
+#endif
     local_io<Op, Finish><<<n, kThreads<Finish>, 0, stream>>>(batches);
     const auto rc = hipGetLastError();
     if (rc == hipErrorStreamCaptureInvalidated || rc == hipErrorStreamCaptureUnsupported)
@@ -48,4 +56,7 @@ int write_submit(const IoBatch* b, uint32_t n, hipStream_t stream) {
 int write_wait(const IoBatch* b, uint32_t n, hipStream_t stream) {
     return enqueue<Operation::Write, true>(b, n, stream);
 }
+#if HCU_DIRECT
+} // inline namespace direct_v1
+#endif
 } // namespace mflashkv::hcu
