@@ -6,8 +6,12 @@
 
 namespace mflashkv::hcu {
 namespace {
+// DTK otherwise assumes a maximum of 256 threads for the 512-thread wait CTA.
+template <bool Finish>
+inline constexpr uint32_t kThreads = Finish ? kFinishThreads : kSubmitThreads;
+
 template <Operation Op, bool Finish>
-__global__ void local_io(const IoBatch* batches) {
+__global__ __launch_bounds__(kThreads<Finish>) void local_io(const IoBatch* batches) {
     __shared__ detail::Scratch scratch;
     const detail::Group g{threadIdx.x, blockDim.x, &scratch};
     const auto& batch = batches[blockIdx.x];
@@ -24,8 +28,7 @@ int enqueue(const IoBatch* batches, uint32_t n, hipStream_t stream) {
         return 0;
     if (!batches)
         return -EINVAL;
-    constexpr uint32_t threads = Finish ? kFinishThreads : kSubmitThreads;
-    local_io<Op, Finish><<<n, threads, 0, stream>>>(batches);
+    local_io<Op, Finish><<<n, kThreads<Finish>, 0, stream>>>(batches);
     const auto rc = hipGetLastError();
     if (rc == hipErrorStreamCaptureInvalidated || rc == hipErrorStreamCaptureUnsupported)
         return -ECANCELED;

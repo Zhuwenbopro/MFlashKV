@@ -98,4 +98,19 @@ int main() {
     assert(link.sq_tail == 3 && link.cq_head == 3 && link.cq_phase == 1);
     assert(link.next_cid == (start_cid + 2 * n + 1) % 65535);
     std::puts("CPU CTA PASS submit=32 finish=512 pages=1025 waves=1023+2 reverse=1 flush=1");
+#if HCU_SQE_CHECK
+    // Reuse a link with old successes and nonzero queue positions. No write
+    // or Flush may be published after the first command fails the readback.
+    link.inject_sqe = true;
+    const auto before = media;
+    run_block(batch, Operation::Write, true);
+    assert(link.fault == io::Fault::SqeMismatch && !link.pending.active);
+    run_block(batch, Operation::Write, false);
+    assert(link.fault == io::Fault::SqeMismatch && !link.pending.active);
+    assert(link.stats.sq_doorbells == 5 && link.stats.cq_doorbells == 5 && link.stats.flushes == 1);
+    assert(link.sq_tail == 3 && link.cq_head == 3 && media == before);
+    for (uint32_t i = 0; i < n; ++i)
+        assert(results[i].code == (i < 1023 ? IoCode::TransportError : IoCode::NotCompleted));
+    std::puts("CPU CTA PASS corrupt_sqe=1 unpublished=1023 unissued=2 pending=0");
+#endif
 }

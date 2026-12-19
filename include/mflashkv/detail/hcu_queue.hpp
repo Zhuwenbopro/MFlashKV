@@ -79,6 +79,14 @@ HCU_INLINE bool post(Link& q, Group g, uint32_t first, bool flush = false) {
             for (uint32_t i = g.rank; i < n; i += g.size)
                 p.results[first + i] = {IoCode::TransportError};
         g.sync();
+        // A failed first wave never reached its doorbell. Retire the batch
+        // here since finish() skips faulted links. Later waves and Flush
+        // already run inside finish(), which still needs the batch results.
+        if (!first && !flush) {
+            if (!g.rank)
+                q.pending = {};
+            g.sync();
+        }
         return false;
     }
 #endif

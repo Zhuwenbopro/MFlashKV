@@ -13,7 +13,7 @@ for check in 0 1; do
             flags=(-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie)
         fi
         echo "CPU scalar, SQE check=$check ASan/UBSan=$san"
-        "${CXX:-g++}" -std=c++17 "${common[@]}" "${flags[@]}" tests/test_hcu_local.cpp -o "$out/scalar"
+        "${CXX:-g++}" -std=c++17 -pthread "${common[@]}" "${flags[@]}" tests/test_hcu_local.cpp -o "$out/scalar"
         UBSAN_OPTIONS=halt_on_error=1 ASAN_OPTIONS=halt_on_error=1 timeout 90 "$out/scalar"
     done
     echo "CPU CTA, SQE check=$check"

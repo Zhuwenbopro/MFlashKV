@@ -50,8 +50,10 @@ int enqueue_read(const mflashkv::IoBatch* batches, uint32_t links, hipStream_t s
 
 ## 验证范围
 
-- [CPU 测试](../tests/test_hcu_local.cpp) 覆盖非对齐页、逆序完成、跨波、完整 CID 周期、空链接、重复提交、错误 CQE、读目标保护、回读故障注入和 Flush 失败。
-- [并行测试](../tests/test_hcu_cta.cpp) 用 32 和 512 个 CPU 线程执行相同的组内分工与屏障，验证逆序完成和 1023 + 2 的拆分。
+- [gfx938 测试](../tests/hcu_local_graph.hip) 用同一张 HIP Graph 顺序执行写提交、写等待、读提交、读等待。每种写策略依次重放 0、271、1023、1024、1025、0 页，每次核对完整介质镜像、读目标、状态、门铃和队列位置。加上 `--simulate --stress` 时连续执行 20 轮，队列和 CID 在轮间延续。测试程序在图外检查 SQ 快照，默认构建的设备端提交路径仍关闭回读。
+- 两种构建都在图内注入重复 CID 和首个 CQE 的 Phase 错误，检查首波失败后是否停止续发并保护读目标。另在普通 HIP 流里同时提交三条独立链路，分别测试损坏的 SQE、批末 Flush 失败、正常写成功，验证错误不会扩散到其他链路。
+- [CPU 测试](../tests/test_hcu_local.cpp) 覆盖非对齐页、逆序完成、跨波、完整 CID 周期、空链接、重复提交、错误 CQE、读目标保护和三条链路同时写入的故障隔离。
+- [并行测试](../tests/test_hcu_cta.cpp) 用 32 和 512 个 CPU 线程执行相同的组内分工与屏障，验证逆序完成和 1023 + 2 的拆分。Debug 首波回读失败时，应清掉未发布的批次、保留链路故障，且不敲门铃。
 - [模拟端点](../include/mflashkv/detail/hcu_sim.hpp) 在敲模拟门铃后的同一 CTA 中执行介质拷贝，使用槽位编号生成模拟 PRP。轮询上限按空轮次计算。模拟无法证明真实 DMA 可见性、设备超时、计算与 SSD 并发收益或掉电持久性。实盘需要独立的控制器初始化、映射和恢复路径。
 
 共享描述符和 NVMe 布局取自 [MiniMax-AI/MFlashKV 提交 17bd23b](https://github.com/MiniMax-AI/MFlashKV/tree/17bd23b8befd3586bbf8b7a6d8e31025bae010f8)，保留 [上游 MIT 声明](../LICENSES/MiniMax-AI-MIT.txt)。在命令填充函数末尾补了显式返回以兼容 DTK。

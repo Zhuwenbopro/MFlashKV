@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 using namespace mflashkv;
@@ -220,23 +221,48 @@ void corrupt_completions() {
 }
 
 void write_errors() {
-    Fixture f(1);
+    // Three links share immutable write pages. Each link has its own queue and media.
+    Fixture f(1), g(depth), ok(depth);
     f.link.inject_sqe = true;
-    cpu::write_submit(f.batch);
-    cpu::write_wait(f.batch);
-    if (HCU_SQE_CHECK)
-        assert(f.link.fault == Fault::SqeMismatch && !f.link.stats.sq_doorbells);
-    else
-        assert(f.results[0].code == IoCode::NvmeError && f.link.stats.sq_doorbells == 1);
-    assert(std::all_of(f.media.begin(), f.media.end(), [](auto v) { return !v; }));
-
-    Fixture g(limit + 1);
     g.link.policy = WritePolicy::BatchFlush;
     g.link.inject_flush_error = true;
-    cpu::write_submit(g.batch);
-    cpu::write_wait(g.batch);
+    for (uint32_t i = 0; i < depth; ++i) {
+        std::memset(ok.items[i].address, uint8_t(1 + i % 255), page);
+        g.items[i].address = ok.items[i].address;
+    }
+    f.items[0].address = ok.items[0].address;
+    for (auto op : {cpu::write_submit, cpu::write_wait}) {
+        std::thread bad_command(op, f.batch), failed_flush(op, g.batch);
+        op(ok.batch);
+        bad_command.join();
+        failed_flush.join();
+    }
+    assert(!f.link.pending.active);
+    assert(!g.link.pending.active && !ok.link.pending.active);
+    if (HCU_SQE_CHECK)
+        assert(f.link.fault == Fault::SqeMismatch && !f.link.stats.sq_doorbells &&
+               f.results[0].code == IoCode::TransportError);
+    else
+        assert(f.link.fault == Fault::None && f.results[0].code == IoCode::NvmeError &&
+               f.link.stats.sq_doorbells == 1);
+    assert(f.link.stats.cq_doorbells == f.link.stats.sq_doorbells);
+    assert(std::all_of(f.media.begin(), f.media.end(), [](auto v) { return !v; }));
+    if (HCU_SQE_CHECK) {
+        f.link.inject_sqe = false;
+        cpu::write_submit(f.batch);
+        assert(f.link.fault == Fault::SqeMismatch && !f.link.pending.active && !f.link.stats.sq_doorbells);
+    }
+    assert(g.link.fault == Fault::None && ok.link.fault == Fault::None);
     g.check_codes(0, g.count, IoCode::NvmeError);
     assert(g.link.stats.sq_doorbells == 3 && g.link.stats.cq_doorbells == 3);
+    ok.check_codes(0, ok.count, IoCode::Success);
+    assert(ok.link.stats.sq_doorbells == 2 && ok.link.stats.cq_doorbells == 2);
+    assert(ok.media == g.media);
+    for (uint32_t i = 0; i < depth; ++i) {
+        assert(g.results[i].nvme_sc == 1);
+        assert(!std::memcmp(ok.media.data() + ok.items[i].block_id * page, ok.items[i].address, page));
+    }
+    std::puts("CPU independent links PASS bad_sqe=1 flush_errors=1024 normal_ok=1024");
 
     // A failed write stops later waves. Siblings must not claim Flush success.
     Fixture h(limit + 1);
@@ -247,6 +273,26 @@ void write_errors() {
     assert(h.results[0].code == IoCode::NvmeError && h.link.stats.sq_doorbells == 1);
     h.check_codes(1, h.count, IoCode::NotCompleted);
     assert(!h.link.stats.flushes);
+#if HCU_SQE_CHECK
+    // Arm corruption only after the first wave. finish() still needs its
+    // results to revoke success if the next wave or the Flush cannot issue.
+    for (uint32_t n : {limit, depth}) {
+        Fixture late(n);
+        late.link.policy = WritePolicy::BatchFlush;
+        cpu::write_submit(late.batch);
+        late.link.inject_sqe = true;
+        cpu::write_wait(late.batch);
+        assert(late.link.fault == Fault::SqeMismatch && !late.link.pending.active);
+        assert(late.link.stats.sq_doorbells == 1 && late.link.stats.cq_doorbells == 1);
+        assert(!late.link.stats.flushes);
+        if (n == limit)
+            late.check_codes(0, n, IoCode::TransportError);
+        else {
+            late.check_codes(0, limit, IoCode::NotCompleted);
+            late.check_codes(limit, n, IoCode::TransportError);
+        }
+    }
+#endif
 }
 
 void lifecycle_errors() {
