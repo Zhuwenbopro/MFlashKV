@@ -1,5 +1,9 @@
 # MFlashKV 海光 HCU 本地 NVMe 读写原型
 
+**[HCU 本地 I/O 库 v1 · 无盘开发版](docs/hcu-local.md)** 提供 `read_submit`、`read_wait`、`write_submit` 和 `write_wait`。队列和暂存区各 1024 项，每波最多 1023 条。用 `make hcu-test` 运行 CPU 测试，用 `make hcu-graph hcu-graph-debug` 编译 gfx938 两版无盘测试程序。新版只访问进程内存或 HBM，不依赖下方实盘驱动。
+
+## 历史实验
+
 这个仓库保留三条可独立检查的路径。最初的 P64 只读基线仍使用主机内存中的队列。新增的读写原型把 I/O 队列放到 HBM，保留每批写入前的主机和驱动核准。一次授权由 HCU 连续处理多个批次，目前仅在内存模拟器中实现。
 
 | 路径 | 队列和数据 | 入口 | 实验边界 |

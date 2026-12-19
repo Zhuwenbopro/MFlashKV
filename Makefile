@@ -4,7 +4,7 @@ HIPCC ?= hipcc
 HIPFLAGS ?= -std=c++17 -O2 -Wall -Wextra --offload-arch=gfx938
 KDIR ?= /lib/modules/$(shell uname -r)/build
 
-test:
+test: hcu-test
 	bash tests/host_check.sh
 	bash tests/site_check.sh
 	python3 -B tests/test_window.py
@@ -37,3 +37,29 @@ rw-lab: check-site
 	mkdir -p build
 	$(HIPCC) -x hip $(HIPFLAGS) -DMF_LAB=1 -I"$(MF_SITE_DIR)" rw/bench.hip -o build/rw-lab
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/rw/driver" MF_SITE_DIR="$(MF_SITE_DIR)" modules
+
+# Standalone v1. The simulated endpoint never loads the historical lab drivers.
+.PHONY: hcu-test hcu-lib hcu-graph hcu-graph-debug
+HCU_HEADERS := $(wildcard include/mflashkv/*.hpp include/mflashkv/detail/*.hpp)
+hcu-test:
+	bash tests/hcu_check.sh
+
+hcu-lib: build/libhcu_local.a
+hcu-graph: build/hcu-local-graph
+hcu-graph-debug: build/hcu-local-graph-debug
+
+build/hcu_local-debug.o build/hcu-local-graph-debug: HCU_CHECK := 1
+build/hcu_local.o build/hcu-local-graph: HCU_CHECK := 0
+build/hcu_local.o build/hcu_local-debug.o: src/hcu_local.hip $(HCU_HEADERS)
+	mkdir -p build
+	$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -DHCU_SQE_CHECK=$(HCU_CHECK) -c $< -o $@
+
+build/libhcu_local-debug.a: build/hcu_local-debug.o
+	$(AR) rcs $@ $<
+build/libhcu_local.a: build/hcu_local.o
+	$(AR) rcs $@ $<
+
+build/hcu-local-graph: tests/hcu_local_graph.hip build/libhcu_local.a
+build/hcu-local-graph-debug: tests/hcu_local_graph.hip build/libhcu_local-debug.a
+build/hcu-local-graph build/hcu-local-graph-debug:
+	$(HIPCC) $(HIPFLAGS) -Iinclude -DHCU_SQE_CHECK=$(HCU_CHECK) -x hip $< -x none $(word 2,$^) -o $@

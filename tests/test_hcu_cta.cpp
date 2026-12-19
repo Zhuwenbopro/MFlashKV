@@ -1,0 +1,101 @@
+// Exercise the actual block-wide barriers and lane partition on CPU memory.
+#include "mflashkv/hcu.hpp"
+#include <algorithm>
+#include <barrier>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <latch>
+#include <memory>
+#include <thread>
+#include <vector>
+
+using namespace mflashkv;
+namespace io = mflashkv::hcu;
+
+namespace {
+void sync_block(void* barrier) {
+    static_cast<std::barrier<>*>(barrier)->arrive_and_wait();
+}
+
+void run_block(const IoBatch& batch, Operation op, bool submit) {
+    static_assert(io::kSubmitThreads == 32 && io::kFinishThreads == 512);
+    const uint32_t size = submit ? io::kSubmitThreads : io::kFinishThreads;
+    std::barrier<> barrier(size);
+    io::detail::Scratch shared{};
+    auto lane = [&](uint32_t rank) {
+        io::detail::Group g{rank, size, &shared, &barrier, sync_block};
+        if (submit)
+            io::detail::issue(batch, op, g);
+        else
+            io::detail::finish(batch, op, g);
+    };
+    // If a cgroup limits threads, no partial block may enter the barrier.
+    std::latch ready(1);
+    bool started = false;
+    std::vector<std::jthread> workers;
+    workers.reserve(size - 1);
+    try {
+        for (uint32_t rank = 1; rank < size; ++rank)
+            workers.emplace_back([&, rank] {
+                ready.wait();
+                if (started)
+                    lane(rank);
+            });
+    } catch (...) {
+        ready.count_down();
+        throw;
+    }
+    started = true;
+    ready.count_down();
+    lane(0);
+}
+} // namespace
+
+int main() {
+    constexpr uint32_t n = 1025, blocks = 2048, start_cid = 65000;
+    auto storage = std::make_unique<io::Storage>();
+    std::vector<uint8_t> media(blocks * kBlockBytes), src(n * kBlockBytes), dst(n * kBlockBytes, 0xa5);
+    std::vector<IoRequest> requests(n);
+    std::vector<IoStatus> results(n);
+    io::Link link{};
+    link.storage = storage.get();
+    link.media = media.data();
+    link.block_count = blocks;
+    link.next_cid = start_cid;
+    link.reverse = true;
+    link.policy = io::WritePolicy::BatchFlush;
+    const IoBatch batch{&link, {requests.data(), &n, n}, results.data()};
+    for (uint32_t i = 0; i < n; ++i) {
+        auto* p = src.data() + i * kBlockBytes;
+        requests[i] = {(197 * i + 63) % blocks, p, 0};
+        for (uint32_t j = 0; j < kBlockBytes; ++j)
+            p[j] = uint8_t((j & 1 ? i : i >> 8) ^ j ^ (j >> 8));
+    }
+
+    for (auto op : {Operation::Write, Operation::Read}) {
+        if (op == Operation::Read) {
+            std::reverse(requests.begin(), requests.end());
+            for (uint32_t i = 0; i < n; ++i)
+                requests[i].address = dst.data() + i * kBlockBytes;
+        }
+        run_block(batch, op, true);
+        assert(link.fault == io::Fault::None && link.stats.sq_doorbells == link.stats.cq_doorbells + 1);
+        for (uint32_t i = 0; i < n; ++i)
+            assert(results[i].code == (i < 1023 ? IoCode::Pending : IoCode::NotCompleted));
+        assert(std::all_of(dst.begin(), dst.end(), [](uint8_t v) { return v == 0xa5; }));
+        run_block(batch, op, false);
+        assert(link.fault == io::Fault::None);
+        for (uint32_t i = 0; i < n; ++i) {
+            assert(results[i].code == IoCode::Success);
+            const auto* expected = src.data() + (op == Operation::Write ? i : n - 1 - i) * kBlockBytes;
+            assert(!std::memcmp(media.data() + requests[i].block_id * kBlockBytes, expected, kBlockBytes));
+            assert(!std::memcmp(requests[i].address, expected, kBlockBytes));
+        }
+    }
+    // Two waves in each direction plus a single Flush. Two queue wraps and one CID wrap.
+    assert(link.stats.sq_doorbells == 5 && link.stats.cq_doorbells == 5 && link.stats.flushes == 1);
+    assert(link.sq_tail == 3 && link.cq_head == 3 && link.cq_phase == 1);
+    assert(link.next_cid == (start_cid + 2 * n + 1) % 65535);
+    std::puts("CPU CTA PASS submit=32 finish=512 pages=1025 waves=1023+2 reverse=1 flush=1");
+}
