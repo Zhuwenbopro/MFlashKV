@@ -74,6 +74,18 @@ hcu-direct: hcu-direct-lib hcu-module
 hcu-module: check-site
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/hcu/driver" MF_SITE_DIR="$(MF_SITE_DIR)" modules
 
+# Build the supervised read-only diagnostic. Nothing here loads a module,
+# detaches a controller, opens a device or launches an HCU kernel.
+.PHONY: hcu-qd1
+hcu-qd1: hcu-module
+	mkdir -p build/qd1
+	set -eu; for unit in src/hcu_local.hip src/hcu_session.hip tests/hcu_qd1.hip; do \
+		$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 \
+			-DHCU_DIRECT=1 -DHCU_SQE_CHECK=1 -c "$$unit" -o "build/qd1/$${unit##*/}.o"; \
+	done
+	$(HIPCC) $(HIPFLAGS) build/qd1/hcu_local.hip.o build/qd1/hcu_session.hip.o \
+		build/qd1/hcu_qd1.hip.o -o build/qd1/qd1-reader
+
 HCU_DIRECT_FLAGS = $(HIPFLAGS) -fPIC -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 -DHCU_DIRECT=1
 hcu-direct-lib: check-site
 	mkdir -p build/direct
