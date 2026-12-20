@@ -74,17 +74,151 @@ hcu-direct: hcu-direct-lib hcu-module
 hcu-module: check-site
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/hcu/driver" MF_SITE_DIR="$(MF_SITE_DIR)" modules
 
-# Build the supervised read-only diagnostic. Nothing here loads a module,
+# Build supervised diagnostics. Nothing here loads a module,
 # detaches a controller, opens a device or launches an HCU kernel.
-.PHONY: hcu-qd1
-hcu-qd1: hcu-module
-	mkdir -p build/qd1
-	set -eu; for unit in src/hcu_local.hip src/hcu_session.hip tests/hcu_qd1.hip; do \
+.PHONY: hcu-qd1 hcu-multi hcu-roundtrip
+# Device-side tracing changes code generation. Opt in with HCU_TEST_FLAGS=-DHCU_TRACE_FLUSH_CQE=1.
+hcu-qd1 hcu-multi hcu-roundtrip: hcu-module
+	mkdir -p build/$(@:hcu-%=%)
+	set -eu; for unit in src/hcu_local.hip src/hcu_session.hip tests/hcu_$(@:hcu-%=%).hip; do \
 		$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 \
-			-DHCU_DIRECT=1 -DHCU_SQE_CHECK=1 -c "$$unit" -o "build/qd1/$${unit##*/}.o"; \
+			-DHCU_DIRECT=1 -DHCU_SQE_CHECK=1 $(HCU_TEST_FLAGS) -c "$$unit" -o "build/$(@:hcu-%=%)/$${unit##*/}.o"; \
 	done
-	$(HIPCC) $(HIPFLAGS) build/qd1/hcu_local.hip.o build/qd1/hcu_session.hip.o \
-		build/qd1/hcu_qd1.hip.o -o build/qd1/qd1-reader
+	cd build/$(@:hcu-%=%) && $(HIPCC) $(HIPFLAGS) hcu_local.hip.o hcu_session.hip.o \
+		hcu_$(@:hcu-%=%).hip.o -o $(if $(filter hcu-roundtrip,$@),roundtrip-test,$(@:hcu-%=%)-reader)
+
+# The stage 5.5 site explicitly enables ABI 2. No implicit expansion of the
+# original 8 MiB grant. Both targets build only, without changing any binding.
+.PHONY: hcu-stress hcu-stress-mock
+hcu-stress: hcu-module
+hcu-stress-mock: check-site
+hcu-stress hcu-stress-mock:
+	mkdir -p build/$(@:hcu-%=%)
+	set -eu; for unit in src/hcu_local.hip $(if $(filter hcu-stress,$@),src/hcu_session.hip) tests/$(subst -,_,$@).hip; do \
+		$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 \
+			-DHCU_DIRECT=1 -DHCU_SQE_CHECK=0 -c "$$unit" -o "build/$(@:hcu-%=%)/$${unit##*/}.o"; \
+	done
+	cd build/$(@:hcu-%=%) && $(HIPCC) $(HIPFLAGS) hcu_local.hip.o $(if $(filter hcu-stress,$@),hcu_session.hip.o) \
+		$(subst -,_,$@).hip.o -o $(@:hcu-%=%)-test
+
+# 5.11. The Graph replay mock owns only private HBM. Both targets build only.
+.PHONY: hcu-mix hcu-mix-mock
+hcu-mix: hcu-module
+hcu-mix-mock: check-site
+hcu-mix hcu-mix-mock:
+	mkdir -p build/$(@:hcu-%=%)
+	set -eu; for unit in src/hcu_local.hip $(if $(filter hcu-mix,$@),src/hcu_session.hip) tests/hcu_mix.hip; do \
+		$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 \
+			-DHCU_DIRECT=1 -DHCU_SQE_CHECK=0 -DHCU_MIX_MOCK=$(if $(filter hcu-mix-mock,$@),1,0) \
+			-c "$$unit" -o "build/$(@:hcu-%=%)/$${unit##*/}.o"; \
+	done
+	cd build/$(@:hcu-%=%) && $(HIPCC) $(HIPFLAGS) hcu_local.hip.o $(if $(filter hcu-mix,$@),hcu_session.hip.o) \
+		hcu_mix.hip.o -o $(@:hcu-%=%)
+
+# 5.12. The Graph replay mock owns only private HBM. Both targets build only.
+.PHONY: hcu-load hcu-load-mock
+hcu-load: hcu-module
+hcu-load-mock: check-site
+hcu-load hcu-load-mock:
+	mkdir -p build/$(@:hcu-%=%)
+	set -eu; for unit in src/hcu_local.hip $(if $(filter hcu-load,$@),src/hcu_session.hip) tests/hcu_load.hip; do \
+		$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 \
+			-DHCU_DIRECT=1 -DHCU_SQE_CHECK=0 -DHCU_LOAD_MOCK=$(if $(filter hcu-load-mock,$@),1,0) \
+			-c "$$unit" -o "build/$(@:hcu-%=%)/$${unit##*/}.o"; \
+	done
+	cd build/$(@:hcu-%=%) && $(HIPCC) $(HIPFLAGS) hcu_local.hip.o $(if $(filter hcu-load,$@),hcu_session.hip.o) \
+		hcu_load.hip.o -o $(@:hcu-%=%)
+
+# Verify the actual scatter client's memory footprint before SSD takeover.
+# This build and the resulting allocation check never open a storage device.
+.PHONY: hcu-write-alloc
+hcu-write-alloc: check-site
+	mkdir -p build
+	$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 \
+		-DHCU_DIRECT=1 -DHCU_SQE_CHECK=0 tests/hcu_write_alloc.hip -o build/write-alloc
+
+# Build the separate ABI 2 supervised scatter probe. No device operations.
+.PHONY: hcu-write-scatter
+hcu-write-scatter: hcu-module
+	mkdir -p build/write-scatter
+	set -eu; for unit in src/hcu_local.hip src/hcu_session.hip tests/hcu_stress.hip; do \
+		$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 -DHCU_SCATTER_WRITE=1 \
+			-DHCU_DIRECT=1 -DHCU_SQE_CHECK=0 -c "$$unit" -o "build/write-scatter/$${unit##*/}.o"; \
+	done
+	cd build/write-scatter && $(HIPCC) $(HIPFLAGS) hcu_local.hip.o hcu_session.hip.o hcu_stress.hip.o -o scatter
+
+# 5.10 private ABI 2 tests. The only controller is a kernel on another
+# stream. No Session or kernel module is linked or loaded by these targets.
+.PHONY: hcu-write-mock hcu-write-hip-mock hcu-write-bench
+hcu-write-hip-mock: private WRITE_TEST_FLAGS = -DHCU_WRITE_HIP_BASELINE=1
+hcu-write-mock hcu-write-hip-mock hcu-write-bench: check-site
+	mkdir -p build/$(@:hcu-%=%)
+	set -eu; for unit in src/hcu_local.hip tests/$(if $(filter hcu-write-bench,$@),hcu_write_bench,hcu_write_mock).hip; do \
+		$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 $(WRITE_TEST_FLAGS) \
+			-DHCU_DIRECT=1 -DHCU_SQE_CHECK=0 -c "$$unit" -o "build/$(@:hcu-%=%)/$${unit##*/}.o"; \
+	done
+	cd build/$(@:hcu-%=%) && $(HIPCC) $(HIPFLAGS) hcu_local.hip.o \
+		$(if $(filter hcu-write-bench,$@),hcu_write_bench,hcu_write_mock).hip.o -o $(@:hcu-%=%)
+
+# Diagnostic controls (including no application copy) are private to this
+# read-only executable. Do not link them into the direct library.
+.PHONY: hcu-read-probe
+hcu-read-probe: hcu-module
+	mkdir -p build/read
+	set -eu; for unit in src/hcu_local.hip src/hcu_session.hip tests/hcu_read_probe.hip; do \
+		$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 \
+			-DHCU_DIRECT=1 -DHCU_SQE_CHECK=0 -c "$$unit" -o "build/read/$${unit##*/}.o"; \
+	done
+	cd build/read && $(HIPCC) $(HIPFLAGS) hcu_local.hip.o hcu_session.hip.o hcu_read_probe.hip.o -o read-probe
+
+# HBM-only control. Build without loading a module or accessing a controller.
+.PHONY: hcu-read-probe-mock
+hcu-read-probe-mock: check-site
+	mkdir -p build/read-mock
+	set -eu; for unit in src/hcu_local.hip tests/hcu_read_probe_mock.hip; do \
+		$(HIPCC) -x hip $(HIPFLAGS) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 \
+			-DHCU_DIRECT=1 -DHCU_SQE_CHECK=0 -c "$$unit" -o "build/read-mock/$${unit##*/}.o"; \
+	done
+	cd build/read-mock && $(HIPCC) $(HIPFLAGS) hcu_local.hip.o hcu_read_probe_mock.hip.o -o read-probe-mock
+
+# 5.7 and 5.8. Build only. The private HBM model has no Session or module dependency.
+.PHONY: hcu-slide hcu-slide-mock hcu-slide-native hcu-slide58 hcu-slide58-mock
+hcu-slide58 hcu-slide58-mock: private SLIDE_VARIANT = -DS58_PROBE=1
+SLIDE_OUT = build/$(patsubst hcu-%,%,$(patsubst %-mock,%,$@))
+HCU_SLIDE_FLAGS = $(HIPFLAGS) $(SLIDE_VARIANT) -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 -DHCU_DIRECT=1 -DHCU_SQE_CHECK=0
+hcu-slide-mock hcu-slide58-mock: check-site
+	mkdir -p $(SLIDE_OUT)
+	$(HIPCC) -x hip $(HCU_SLIDE_FLAGS) -c tests/hcu_slide_mock.hip -o $(SLIDE_OUT)/mock.o
+	$(HIPCC) $(HIPFLAGS) $(SLIDE_OUT)/mock.o -o $(SLIDE_OUT)/mock
+
+hcu-slide hcu-slide58: hcu-module
+	mkdir -p $(SLIDE_OUT)
+	set -eu; for unit in src/hcu_local.hip src/hcu_session.hip tests/hcu_slide.hip; do \
+		$(HIPCC) -x hip $(HCU_SLIDE_FLAGS) -c "$$unit" -o "$(SLIDE_OUT)/$${unit##*/}.o"; \
+	done
+	cd $(SLIDE_OUT) && $(HIPCC) $(HIPFLAGS) hcu_local.hip.o hcu_session.hip.o hcu_slide.hip.o -o slide
+
+# 5.9. Both link the production launchers. The mock uses private HBM only.
+# The supervised overlap target also needs hipBLAS and an ABI 3 site.
+.PHONY: hcu-overlap hcu-overlap-mock hcu-overlap-order
+hcu-overlap hcu-overlap-order: hcu-module
+hcu-overlap-order: private SLIDE_VARIANT = -DS59_ORDERING=1
+OVERLAP_TEST = $(if $(filter hcu-overlap-mock,$@),hcu_overlap_mock,hcu_overlap)
+hcu-overlap-mock: check-site
+hcu-overlap hcu-overlap-mock hcu-overlap-order:
+	mkdir -p build/$(@:hcu-%=%)
+	set -eu; for unit in src/hcu_local.hip $(if $(filter-out hcu-overlap-mock,$@),src/hcu_session.hip) tests/$(OVERLAP_TEST).hip; do \
+		$(HIPCC) -x hip $(HCU_SLIDE_FLAGS) -c "$$unit" -o "build/$(@:hcu-%=%)/$${unit##*/}.o"; \
+	done
+	cd build/$(@:hcu-%=%) && $(HIPCC) $(HIPFLAGS) hcu_local.hip.o $(if $(filter-out hcu-overlap-mock,$@),hcu_session.hip.o) \
+		$(OVERLAP_TEST).hip.o $(if $(filter-out hcu-overlap-mock,$@),-lhipblas) -o $(@:hcu-%=%)
+
+hcu-slide-native:
+	@test -n "$(MFH_NATIVE_OFFSET)" || { echo "Set authorized byte offset MFH_NATIVE_OFFSET" >&2; exit 2; }
+	mkdir -p build/slide
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror tests/hcu_slide_order.cpp -o build/slide/pages
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -DMFH_NATIVE_OFFSET=$(MFH_NATIVE_OFFSET)ULL \
+		-DMFH_NATIVE_BYTES=1073741824ULL tests/hcu_read_native57.c -o build/slide/native57
 
 HCU_DIRECT_FLAGS = $(HIPFLAGS) -fPIC -Iinclude -I"$(MF_SITE_DIR)" -DMF_LAB=1 -DHCU_DIRECT=1
 hcu-direct-lib: check-site

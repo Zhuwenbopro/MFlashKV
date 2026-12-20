@@ -8,12 +8,24 @@ static_assert(sizeof(nvme::Command) * kDepth == MFH_SQ_BYTES &&
               sizeof(nvme::Completion) * kDepth == MFH_CQ_BYTES);
 
 HCU_INLINE bool valid_endpoint(const Link& q) {
-    const auto base = uintptr_t(q.hbm), db = uintptr_t(q.db);
-    return base && db && !(base % MFH_PAGE) && !(db % MFH_PAGE) &&
-           base <= UINTPTR_MAX - PEER_BYTES && db <= UINTPTR_MAX - MFH_PAGE &&
-           (base + PEER_BYTES <= db || db + MFH_PAGE <= base) &&
+    return direct_mapping_ok(q.hbm, q.db, q.hdp) &&
            mfh_grant_ok(&q.grant) && q.block_count == q.grant.blocks &&
            q.policy == direct_policy(q.grant.policy) && q.remaining <= q.grant.budget;
+}
+
+// One leader per SQ doorbell. Order the HDP write and readback before MMIO.
+// The readback value is not a status code. CQ acknowledgments skip this step.
+HCU_INLINE void flush_hdp(uint32_t* reg) {
+#if defined(__HIP__)
+    __threadfence_system();
+    __hip_atomic_store(reg, uint32_t(1), __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+    (void)__hip_atomic_load(reg, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+#else
+    __atomic_store_n(reg, uint32_t(1), __ATOMIC_SEQ_CST);
+    (void)__atomic_load_n(reg, __ATOMIC_SEQ_CST);
+#endif
+    return;
 }
 
 // The HCU addresses the peer allocation via virtual pointers. Only the SSD
@@ -39,6 +51,7 @@ HCU_INLINE bool intersects(uintptr_t a, uint64_t size, const void* b, uint64_t l
 HCU_INLINE bool app_range(const Link& q, const IoBatch& b, uintptr_t ptr, uint64_t size) {
     return ptr && ptr <= UINTPTR_MAX - size &&
            !intersects(ptr, size, q.hbm, PEER_BYTES) && !intersects(ptr, size, q.db, MFH_PAGE) &&
+           !intersects(ptr, size, q.hdp, sizeof(*q.hdp)) &&
            !intersects(ptr, size, &q, sizeof(q)) && !intersects(ptr, size, &b, sizeof(b));
 }
 

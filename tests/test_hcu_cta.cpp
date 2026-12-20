@@ -60,10 +60,11 @@ int main() {
     auto peer = std::make_unique<Peer>();
     auto* base = peer->bytes;
     alignas(4096) uint32_t db[1024]{};
+    uint32_t hdp = 0;
     const uint32_t n = 1023, start = 991, cid = 65530, tail = (start + n) % 1024;
     io::Link link{};
     const mfh_grant grant{MFH_RW_LBA, MF_BAR_START, MFH_ABI, PEER_BYTES, 1024, 2, 4, 2048, MFH_NORMAL, n * 2};
-    assert(io::bind_direct(link, grant, base, db, 10));
+    assert(io::bind_direct(link, grant, base, db, &hdp, 10));
     link.sq_tail = link.cq_head = db[4] = db[5] = start;
     link.next_cid = cid;
     std::vector<uint8_t> app(n * kBlockBytes);
@@ -74,6 +75,8 @@ int main() {
         requests[i] = {i, app.data() + i * kBlockBytes, 0};
     run_block(batch, Operation::Read, true);
     assert(db[4] == tail && db[5] == start && link.remaining == n && link.fault == io::Fault::None);
+    assert(link.hdp == &hdp && hdp == 1 && link.stats.hdp_flushes == 1);
+    hdp = 0;
     auto* cq = reinterpret_cast<nvme::Completion*>(base + MFH_CQ_OFFSET);
     for (uint32_t j = 0; j < n; ++j) {
         const auto i = n - j - 1;
@@ -84,6 +87,7 @@ int main() {
     }
     run_block(batch, Operation::Read, false);
     assert(link.fault == io::Fault::None && !link.pending.active && db[5] == tail && link.cq_phase == 0);
+    assert(!hdp && link.stats.hdp_flushes == 1);
     for (uint32_t i = 0; i < n; ++i) {
         assert(results[i].code == IoCode::Success);
         assert(!std::memcmp(requests[i].address, base + MFH_DATA_OFFSET + i * kBlockBytes, kBlockBytes));
@@ -92,6 +96,7 @@ int main() {
     requests.back().block_id = requests[0].block_id;
     run_block(batch, Operation::Write, true);
     assert(link.fault == io::Fault::Denied && link.remaining == n && db[4] == tail);
+    assert(!hdp && link.stats.hdp_flushes == 1);
     for (const auto& result : results)
         assert(result.code == IoCode::TransportError);
     std::puts("CPU DIRECT CTA PASS submit=32 finish=512 reverse=1 ring_wrap=1 cid_wrap=1 duplicate_write_denied=1");

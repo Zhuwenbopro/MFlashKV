@@ -9,7 +9,16 @@ namespace mflashkv::hcu::detail {
 struct Scratch {
     uint32_t seen[(kDepth + 31) / 32];
 #if HCU_DIRECT
-    uint32_t targets[(MFH_BLOCKS + 31) / 32];
+    union {
+        uint32_t targets[(MFH_BLOCKS + 31) / 32];
+#if MFH_READ_1G && !HCU_SQE_CHECK && defined(__HIP__)
+        // Read wait and write reservation never run in the same CTA.
+        struct {
+            uint32_t active[kDepth], tag[kDepth], ready[kDepth];
+            uint32_t invalid, stop_refill;
+        } window;
+#endif
+    };
     uint64_t completion[kDepth];
 #endif
     uint32_t flag, prefix;

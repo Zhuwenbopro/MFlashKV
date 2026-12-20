@@ -48,7 +48,8 @@ int Session::start(uint32_t budget, uint32_t poll_limit, uint32_t policy) {
         return -EIO;
     const auto* arch = props.gcnArchName;
     if (strcasecmp(bus, MF_HCU_PCI) || props.warpSize != 64 || std::strncmp(arch, "gfx938", 6) ||
-        (arch[6] && arch[6] != ':'))
+        (arch[6] && arch[6] != ':') || !props.hdpMemFlushCntl ||
+        uintptr_t(props.hdpMemFlushCntl) % alignof(uint32_t))
         return -ENODEV;
 
     if (hipExtMallocWithFlags(&peer_, PEER_BYTES, hipDeviceMallocUncached) != hipSuccess)
@@ -87,8 +88,14 @@ int Session::start(uint32_t budget, uint32_t poll_limit, uint32_t policy) {
     if (hipHostGetDevicePointer(&db, page_, 0) != hipSuccess)
         return -EIO;
     Link image{};
-    if (!bind_direct(image, response.grant, peer_, db, poll_limit))
+    if (!bind_direct(image, response.grant, peer_, db, props.hdpMemFlushCntl, poll_limit))
         return -EPROTO;
+#if MFH_STRESS_1G
+    int khz = 0;
+    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device_) != hipSuccess || khz <= 0)
+        return -ENODEV;
+    image.write_timeout_ticks = uint64_t(khz) * 5000;
+#endif
     if (hipMemcpy(link_, &image, sizeof(image), hipMemcpyHostToDevice) != hipSuccess ||
         hipDeviceSynchronize() != hipSuccess)
         return -EIO;

@@ -53,11 +53,48 @@ HCU_INLINE bool mismatch(const nvme::Command& stored, const nvme::Command& expec
 }
 #endif
 
+// Hip matches PR #33's local write staging. Grouped retains the same slot
+// assignment and publication point, with independent groups of 32 lanes.
+enum class WritePath { Legacy, Hip, Grouped };
+#if HCU_DIRECT && MFH_STRESS_1G && defined(__HIP__) && !HCU_SQE_CHECK && !defined(HCU_WRITE_HIP_BASELINE)
+inline constexpr WritePath kWritePath = WritePath::Grouped;
+#else
+inline constexpr WritePath kWritePath = WritePath::Hip;
+#endif
+
+template <WritePath Path>
+HCU_INLINE void stage_page(uint8_t* dst, const uint8_t* src, uint32_t rank, uint32_t width) {
+#if HCU_DIRECT && defined(__HIP__)
+    if constexpr (Path != WritePath::Legacy) {
+        if (!((uintptr_t(dst) | uintptr_t(src)) & 7u)) {
+            const auto* from = reinterpret_cast<const uint64_t*>(src) + rank;
+            auto* to = reinterpret_cast<uint64_t*>(dst) + rank;
+            if (width == kSubmitThreads) {
+                constexpr unsigned words = kBlockBytes / sizeof(uint64_t) / kSubmitThreads;
+                uint64_t tmp[words];
+#pragma unroll
+                for (unsigned i = 0; i < words; ++i) tmp[i] = from[i * kSubmitThreads];
+#pragma unroll
+                for (unsigned i = 0; i < words; ++i) to[i * kSubmitThreads] = tmp[i];
+            } else {
+                for (unsigned j = 0; j + rank < kBlockBytes / sizeof(uint64_t); j += width)
+                    to[j] = from[j];
+            }
+            return;
+        }
+    }
+#endif
+    copy_page(dst, src, rank, width);
+    return;
+}
+
 // At most one wave is outstanding. Use a dedicated command (and CID) for Flush.
-HCU_INLINE bool post(Link& q, Group g, uint32_t first, bool flush = false) {
+template <WritePath Path = kWritePath>
+HCU_INLINE bool post(Link& q, Group g, uint32_t first, bool flush = false,
+                     uint32_t window = kMaxWave) {
     auto& p = q.pending;
     const auto s = view(q);
-    const uint32_t n = flush ? 1 : nvme::wave_size(p.count - first, kDepth);
+    const uint32_t n = flush ? 1 : nvme::wave_size(p.count - first, window + 1);
     const uint32_t start = q.sq_tail;
     if (!flush) {
         bool invalid = false;
@@ -68,8 +105,10 @@ HCU_INLINE bool post(Link& q, Group g, uint32_t first, bool flush = false) {
         if (g.any(invalid))
             return false;
         if (p.op == Operation::Write) {
-            for (uint32_t i = 0; i < n; ++i)
-                copy_page(s.slots[i], p.items[first + i].address, g.rank, g.size);
+            const uint32_t width = Path == WritePath::Grouped && g.size >= kSubmitThreads
+                                       ? kSubmitThreads : g.size;
+            for (uint32_t i = g.rank / width; i < n; i += g.size / width)
+                stage_page<Path>(s.slots[i], p.items[first + i].address, g.rank % width, width);
         }
     }
     for (uint32_t i = g.rank; i < n; i += g.size) {
@@ -114,7 +153,16 @@ HCU_INLINE bool post(Link& q, Group g, uint32_t first, bool flush = false) {
 #endif
     if (!g.rank) {
         const uint32_t tail = nvme::ring_advance(start, n, kDepth);
+#if HCU_DIRECT
+        flush_hdp(q.hdp);
+#endif
         ring(s.sq_db, tail);
+#if HCU_DIRECT && MFH_STRESS_1G && defined(__HIP__)
+        if (p.op == Operation::Write) q.write_start = wall_clock64();
+#endif
+#if HCU_DIRECT
+        ++q.stats.hdp_flushes;
+#endif
         p.issued = n;
         p.base_cid = q.next_cid;
         q.next_cid = nvme::advance_cid(uint16_t(q.next_cid), n);
@@ -151,9 +199,39 @@ HCU_INLINE uint64_t completed_word([[maybe_unused]] const QueueView& s,
 #endif
 }
 
+// The normal path keeps the upstream group size. Read-only experiments can
+// specialize the copy and limit lookahead without changing queue ownership.
+enum class Step { Begin, Poll, Check, Copy, Post, End };
+struct DefaultRead {
+    static constexpr uint32_t lanes = kSubmitThreads, scan = kDepth;
+    HCU_INLINE void move(uint8_t* dst, const uint8_t* src, uint32_t lane, uint32_t width) const {
+#if HCU_DIRECT && MFH_READ_1G && defined(__HIP__)
+        // HIP #33 (src/hip/local.hpp): allow the 16 independent slot loads
+        // per lane to overlap. Keep byte-safe copies for unaligned buffers.
+        constexpr uint32_t words = kBlockBytes / sizeof(uint64_t) / lanes;
+        if (width == lanes && !((uintptr_t(dst) | uintptr_t(src)) & 7u)) {
+            uint64_t tmp[words];
+#pragma unroll
+            for (uint32_t i = 0; i < words; ++i)
+                __builtin_memcpy(&tmp[i], src + 8 * (lane + i * lanes), 8);
+#pragma unroll
+            for (uint32_t i = 0; i < words; ++i)
+                __builtin_memcpy(dst + 8 * (lane + i * lanes), &tmp[i], 8);
+            return;
+        }
+#endif
+        copy_page(dst, src, lane, width);
+        return;
+    }
+    HCU_INLINE void stamp(Step, uint32_t = 0) { return; }
+};
+
 // Consume a contiguous prefix in CQ order. CID (not the CQ offset) selects the
 // destination of each completion, including across both kinds of ring wrap.
-HCU_INLINE IoStatus drain(Link& q, Group g, uint32_t first, bool flush = false) {
+template <typename Reader = DefaultRead>
+HCU_INLINE IoStatus drain(Link& q, Group g, uint32_t first, bool flush = false, Reader reader = {}) {
+    static_assert(Reader::scan && Reader::scan <= kDepth && Reader::lanes &&
+                  kFinishThreads % Reader::lanes == 0);
     auto& p = q.pending;
     const auto s = view(q);
     const uint32_t n = p.issued;
@@ -163,10 +241,24 @@ HCU_INLINE IoStatus drain(Link& q, Group g, uint32_t first, bool flush = false) 
     uint32_t done = 0, empty_polls = 0;
     IoStatus result{IoCode::Success};
     while (done < n) {
-        if (!g.rank)
-            g.scratch->prefix = n;
+        const uint32_t limit = Reader::scan >= kDepth || n - done <= Reader::scan ? n : done + Reader::scan;
+        if (!g.rank) {
+            g.scratch->prefix = limit;
+#if HCU_DIRECT && MFH_STRESS_1G && defined(__HIP__)
+            // Count time spent between submit and wait too. Partial progress
+            // must not reset this per-wave deadline. Flush gets its own.
+            if (p.op == Operation::Write)
+                g.scratch->flag = wall_clock64() - q.write_start >= q.write_timeout_ticks;
+#endif
+        }
         g.sync();
-        for (uint32_t j = done + g.rank; j < n; j += g.size) {
+#if HCU_DIRECT && MFH_STRESS_1G && defined(__HIP__)
+        if (p.op == Operation::Write && g.scratch->flag) {
+            fail(q, g, Fault::Timeout);
+            return {IoCode::TransportError};
+        }
+#endif
+        for (uint32_t j = done + g.rank; j < limit; j += g.size) {
             const uint32_t pos = head + j;
             const auto word = acquire_cqe(s.cq[pos % kDepth]);
             if (((word >> 48) & 1) != (phase ^ (pos >= kDepth))) {
@@ -180,6 +272,7 @@ HCU_INLINE IoStatus drain(Link& q, Group g, uint32_t first, bool flush = false) 
         g.sync();
         const uint32_t end = g.scratch->prefix;
         g.sync();
+        reader.stamp(Step::Poll, end - done);
         if (end == done) {
             if (++empty_polls >= q.poll_limit) {
                 fail(q, g, Fault::Timeout);
@@ -196,33 +289,65 @@ HCU_INLINE IoStatus drain(Link& q, Group g, uint32_t first, bool flush = false) 
                 bad = true;
                 continue;
             }
+#if HCU_DIRECT
+            // A drained queue has identical SQ and CQ cursors at wave
+            // entry. SQHD must cover the completed command, even on wrap.
+            const uint32_t fetched = (uint16_t(word) + kDepth - head) % kDepth;
+            if (p.op == Operation::Write && (fetched <= i || fetched > n)) {
+                bad = true;
+                continue;
+            }
+#endif
             const uint32_t mask = 1u << (i % 32);
             bad |= (g.mark(&g.scratch->seen[i / 32], mask) & mask) != 0;
             errors |= (word >> 49) != 0;
         }
         if (g.any(bad)) {
+#if HCU_DIRECT && HCU_SQE_CHECK && defined(__HIP__) && defined(HCU_TRACE_FLUSH_CQE) && HCU_TRACE_FLUSH_CQE
+            // The sole Flush CQE is already latched. A second load from HBM
+            // could return a different value after the original rejection.
+            if (flush && !g.rank) {
+                const auto word = completed_word(s, g, head);
+                printf("INVALID FLUSH CQE pos=%u phase=%u base_cid=%u issued=%u "
+                       "dw3=%08x dw2=%08x sqhd=%u sqid=%u cid=%u status=%u\n",
+                       head, phase, p.base_cid, n, uint32_t(word >> 32), uint32_t(word),
+                       uint32_t(word & 0xffff), uint32_t((word >> 16) & 0xffff),
+                       uint32_t((word >> 32) & 0xffff), uint32_t(word >> 48));
+            }
+#endif
             fail(q, g, Fault::InvalidCompletion);
             return {IoCode::TransportError};
         }
         if (g.any(errors))
             result.code = IoCode::NvmeError;
+        reader.stamp(Step::Check);
         // All lanes see the same flush status. Successful reads are copied by
         // one logical 32-thread group per slot, including on wave64.
         if (flush) {
             result = status_of(uint32_t(completed_word(s, g, head) >> 48));
+#if HCU_DIRECT
+        } else if (p.op == Operation::Write) {
+            // Writes have no return payload. One lane can finish one CQE.
+            for (uint32_t j = done + g.rank; j < end; j += g.size) {
+                const uint64_t word = completed_word(s, g, (head + j) % kDepth);
+                const uint32_t i = nvme::cid_slot(uint16_t(word >> 32), uint16_t(p.base_cid));
+                p.results[first + i] = status_of(uint32_t(word >> 48));
+            }
+#endif
         } else {
-            const uint32_t lanes = g.size == 1 ? 1 : kSubmitThreads;
+            const uint32_t lanes = g.size == 1 ? 1 : Reader::lanes;
             for (uint32_t j = done + g.rank / lanes; j < end; j += g.size / lanes) {
                 const uint64_t word = completed_word(s, g, (head + j) % kDepth);
                 const uint32_t i = nvme::cid_slot(uint16_t(word >> 32), uint16_t(p.base_cid));
                 const IoStatus status = status_of(uint32_t(word >> 48));
                 if (status.code == IoCode::Success && p.op == Operation::Read)
-                    copy_page(p.items[first + i].address, s.slots[i], g.rank % lanes, lanes);
+                    reader.move(p.items[first + i].address, s.slots[i], g.rank % lanes, lanes);
                 if (g.rank % lanes == 0)
                     p.results[first + i] = status;
             }
         }
         g.sync();
+        reader.stamp(Step::Copy);
         done = end;
     }
     if (!g.rank) {
@@ -248,7 +373,8 @@ HCU_INLINE void reject(const IoBatch& b, Group g) {
     return;
 }
 
-HCU_INLINE void issue(const IoBatch& b, Operation op, Group g) {
+template <WritePath Path = kWritePath>
+HCU_INLINE void issue(const IoBatch& b, Operation op, Group g, uint32_t window = 0) {
     if (!b.link) {
         reject(b, g);
         return;
@@ -287,13 +413,18 @@ HCU_INLINE void issue(const IoBatch& b, Operation op, Group g) {
     }
 #endif
     if (!g.rank)
-        q.pending = {r.items, b.results, r.count, n, r.capacity, 0, 0, op, q.policy, true};
+        q.pending = {r.items, b.results, r.count, n, r.capacity, 0, 0, op, q.policy, true, window != 0};
     g.sync();
     if (n <= r.capacity)
-        post(q, g, 0);
+        post<Path>(q, g, 0, false, window ? window : kMaxWave);
 }
 
-HCU_INLINE void finish(const IoBatch& b, Operation op, Group g) {
+#if HCU_DIRECT && MFH_READ_1G && !HCU_SQE_CHECK && defined(__HIP__)
+#include "hcu_window.hpp"
+#endif
+
+template <WritePath Path = kWritePath, typename Reader = DefaultRead>
+HCU_INLINE void finish(const IoBatch& b, Operation op, Group g, Reader reader = {}) {
     if (!b.link) {
         reject(b, g);
         return;
@@ -317,28 +448,50 @@ HCU_INLINE void finish(const IoBatch& b, Operation op, Group g) {
         return;
     }
     uint32_t first = 0;
+#if HCU_DIRECT && MFH_READ_1G && !HCU_SQE_CHECK && defined(__HIP__)
+    if (p.sliding) {
+        finish_window(q, g);
+        g.sync();
+        if (q.fault == Fault::Protocol) return;
+    } else
+#endif
     if (p.issued) {
+        reader.stamp(Step::Begin);
         for (;;) {
-            const auto status = drain(q, g, first);
+            const auto status = drain(q, g, first, false, reader);
+            reader.stamp(Step::End);
             if (status.code == IoCode::TransportError) {
                 for (uint32_t i = g.rank; i < p.issued; i += g.size)
                     if (p.results[first + i].code == IoCode::Pending)
                         p.results[first + i] = status;
                 break;
             }
-            if (status.code != IoCode::Success)
+            if (status.code != IoCode::Success) {
+#if HCU_DIRECT
+                if (op == Operation::Write) fail(q, g, Fault::WriteError);
+#endif
                 break;
+            }
             first += p.issued;
-            if (first == p.count || !post(q, g, first))
+            if (first == p.count || !post<Path>(q, g, first))
                 break;
+            reader.stamp(Step::Post);
         }
         // A failed Flush cannot leave a success visible for a write whose
         // requested completion contract included this namespace flush.
         if (op == Operation::Write && p.policy == WritePolicy::BatchFlush) {
             g.sync();
             IoStatus flush{IoCode::NotCompleted};
+#if HCU_DIRECT
+            // The flush contract was not met. Already written pages cannot
+            // be described as never submitted. Preserve individual SC/SCT.
+            flush = {IoCode::TransportError};
+#endif
             if (first == p.count)
-                flush = post(q, g, first, true) ? drain(q, g, first, true) : IoStatus{IoCode::TransportError};
+                flush = post<Path>(q, g, first, true) ? drain(q, g, first, true) : IoStatus{IoCode::TransportError};
+#if HCU_DIRECT
+            if (flush.code == IoCode::NvmeError) fail(q, g, Fault::WriteError);
+#endif
             if (flush.code != IoCode::Success)
                 for (uint64_t i = g.rank; i < p.count; i += g.size)
                     if (p.results[i].code == IoCode::Success)

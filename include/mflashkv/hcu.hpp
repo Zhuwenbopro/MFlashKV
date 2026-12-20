@@ -23,14 +23,21 @@ inline constexpr uint32_t kDepth = 1024;
 inline constexpr uint32_t kMaxWave = kDepth - 1;
 inline constexpr uint32_t kSubmitThreads = 32;
 inline constexpr uint32_t kFinishThreads = 16 * kSubmitThreads;
+#if HCU_DIRECT && (MFH_STRESS_1G || MFH_READ_1G)
+inline constexpr uint32_t kMaxBlocks = MFH_BLOCKS;
+#else
 inline constexpr uint32_t kMaxBlocks = 4096;
+#endif
 
 enum class WritePolicy : uint32_t { Normal, Fua, BatchFlush };
-enum class Fault : uint32_t { None, InvalidLink, Protocol, SqeMismatch, InvalidCompletion, Timeout, Denied };
+enum class Fault : uint32_t { None, InvalidLink, Protocol, SqeMismatch, InvalidCompletion, Timeout, Denied, WriteError };
 
 struct Counters {
     uint64_t sq_doorbells = 0, cq_doorbells = 0;
     uint64_t reads = 0, writes = 0, flushes = 0, sqe_checks = 0;
+#if HCU_DIRECT
+    uint64_t hdp_flushes = 0; // SQ publication, independent of NVMe Flush
+#endif
 };
 
 // Zero-initialize before first use. Slot addresses and doorbells are synthetic.
@@ -50,6 +57,7 @@ struct Pending {
     Operation op = Operation::Read;
     WritePolicy policy = WritePolicy::Normal;
     bool active = false;
+    bool sliding = false;
 };
 
 // Use one exclusive Link and Storage per batch. Freeze the configuration, request
@@ -58,13 +66,18 @@ struct Pending {
 #if HCU_DIRECT
 // Distinct link type and launch symbols prevent linking a simulator against
 // a descriptor containing live doorbells, or the reverse.
-inline namespace direct_v1 {
+#if MFH_STRESS_1G
+inline namespace direct_rw_v3 {
+#else
+inline namespace direct_v2 {
+#endif
 #endif
 struct Link : IoLinkDevice {
 #if HCU_DIRECT
     mfh_grant grant{};
     uint8_t* hbm = nullptr;
     uint32_t* db = nullptr;
+    uint32_t* hdp = nullptr; // DTK's per-device HDP flush register
     uint32_t remaining = 0;
 #else
     Storage* storage = nullptr;
@@ -77,6 +90,10 @@ struct Link : IoLinkDevice {
     Counters stats{};
     Pending pending{};
     uint32_t poll_limit = 1024;
+#if HCU_DIRECT && MFH_STRESS_1G
+    // 5 s at 25 MHz for synthetic gfx938 queues. Session uses the reported rate.
+    uint64_t write_timeout_ticks = 125000000, write_start = 0;
+#endif
 #if !HCU_DIRECT
     bool reverse = false, inject_sqe = false, inject_flush_error = false;
 #endif
@@ -98,16 +115,28 @@ inline WritePolicy direct_policy(uint32_t mode) {
            mode == MFH_BATCH_FLUSH ? WritePolicy::BatchFlush : WritePolicy::Normal;
 }
 
+#if defined(__HIP__)
+__host__ __device__
+#endif
+inline bool direct_mapping_ok(const void* hbm, const void* doorbells, const uint32_t* hdp) {
+    const uintptr_t base = uintptr_t(hbm), db = uintptr_t(doorbells), reg = uintptr_t(hdp);
+    return base && db && reg && !(base % MFH_PAGE) && !(db % MFH_PAGE) && !(reg % alignof(uint32_t)) &&
+           base <= UINTPTR_MAX - PEER_BYTES && db <= UINTPTR_MAX - MFH_PAGE &&
+           reg <= UINTPTR_MAX - sizeof(*hdp) &&
+           (base + PEER_BYTES <= db || db + MFH_PAGE <= base) &&
+           (reg + sizeof(*hdp) <= base || reg >= base + PEER_BYTES) &&
+           (reg + sizeof(*hdp) <= db || reg >= db + MFH_PAGE);
+}
+
 // Initialize a fresh, stopped link only. The session owns all backing memory.
-inline bool bind_direct(Link& out, const mfh_grant& grant, void* hbm, void* doorbells, uint32_t polls) {
-    const uintptr_t base = uintptr_t(hbm), db = uintptr_t(doorbells);
-    if (!polls || !mfh_grant_ok(&grant) || !base || !db || base % MFH_PAGE || db % MFH_PAGE ||
-        base > UINTPTR_MAX - PEER_BYTES || db > UINTPTR_MAX - MFH_PAGE ||
-        (db < base + PEER_BYTES && base < db + MFH_PAGE))
+inline bool bind_direct(Link& out, const mfh_grant& grant, void* hbm, void* doorbells,
+                        uint32_t* hdp, uint32_t polls) {
+    if (!polls || !mfh_grant_ok(&grant) || !direct_mapping_ok(hbm, doorbells, hdp))
         return false;
     out = Link{};
     out.hbm = static_cast<uint8_t*>(hbm);
     out.db = static_cast<uint32_t*>(doorbells);
+    out.hdp = hdp;
     out.grant = grant;
     out.remaining = grant.budget;
     out.policy = direct_policy(grant.policy);
@@ -121,12 +150,18 @@ inline bool bind_direct(Link& out, const mfh_grant& grant, void* hbm, void* door
 // Enqueue only. n counts links. The device count on each link can span waves.
 // Check stream completion, link.fault and each IoStatus before using read data.
 int read_submit(const IoBatch* batches, uint32_t n, hipStream_t stream);
+#if HCU_DIRECT && MFH_READ_1G && !HCU_SQE_CHECK
+// Opt in on the read-only profile. Post min(count, window) now. The same
+// read_wait drives refills. Enqueue both on an independent I/O stream for
+// continuous progress during compute, joining it before consuming the batch.
+int read_submit(const IoBatch* batches, uint32_t n, hipStream_t stream, uint32_t window);
+#endif
 int read_wait(const IoBatch* batches, uint32_t n, hipStream_t stream);
 int write_submit(const IoBatch* batches, uint32_t n, hipStream_t stream);
 int write_wait(const IoBatch* batches, uint32_t n, hipStream_t stream);
 #endif
 #if HCU_DIRECT
-} // inline namespace direct_v1
+} // direct profile
 #endif
 } // namespace mflashkv::hcu
 

@@ -3,16 +3,7 @@
 #include "mflashkv/hcu_session.hpp"
 #include <hip/hip_runtime.h>
 #include <array>
-#include <cerrno>
-#include <cstdio>
-#include <cstring>
-#include <fcntl.h>
-#include <linux/magic.h>
-#include <signal.h>
-#include <sys/resource.h>
-#include <sys/stat.h>
-#include <sys/vfs.h>
-#include <unistd.h>
+#include "hcu_supervised.hpp"
 #include <vector>
 
 using namespace mflashkv;
@@ -28,42 +19,7 @@ struct Batch {
     Page before, dest, after;
 };
 
-bool monitored() {
-    struct stat s{};
-    if (lstat("ABORT", &s) == 0 || errno != ENOENT)
-        return false;
-    int fd = open("monitor.pid", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0)
-        return false;
-    char pid[24]{};
-    const auto n = read(fd, pid, sizeof(pid) - 1);
-    close(fd);
-    int p = 0;
-    return n > 0 && std::sscanf(pid, "%d", &p) == 1 && p > 1 && !kill(p, 0) &&
-           !lstat("monitor.ready", &s) && S_ISREG(s.st_mode) && !s.st_uid;
-}
-
-bool reference(Page& out) {
-    struct stat s{};
-    struct statfs fs{};
-    if (getuid() || geteuid() || stat(".", &s) || s.st_uid || (s.st_mode & 0077) ||
-        statfs(".", &fs) || fs.f_type != TMPFS_MAGIC || !monitored())
-        return false;
-    const int fd = open("ref.bin", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0)
-        return false;
-    const bool ok = !fstat(fd, &s) && S_ISREG(s.st_mode) && !s.st_uid && !(s.st_mode & 0077) &&
-                    s.st_size == MFH_PAGE && read(fd, out.data(), out.size()) == MFH_PAGE;
-    close(fd);
-    return ok;
-}
-
-[[noreturn]] void quarantine() {
-    std::fprintf(stderr, "QUARANTINE pid=%d retain HIP, peer and controller ownership\n", getpid());
-    std::fflush(nullptr);
-    for (;;)
-        pause();
-}
+using namespace supervised;
 
 bool check_image(const Page& ref, const Batch& b, const io::Link& q, const io::Link& initial,
                  const std::vector<uint8_t>& peer) {
@@ -72,6 +28,7 @@ bool check_image(const Page& ref, const Batch& b, const io::Link& q, const io::L
     if (q.fault != io::Fault::None || q.pending.active || q.remaining || q.sq_tail != 1 ||
         q.cq_head != 1 || q.next_cid != 1 || q.cq_phase != 1 || t.reads != 1 || t.writes || t.flushes ||
         t.sq_doorbells != 1 || t.cq_doorbells != 1 || t.sqe_checks != 1 || q.hbm != initial.hbm ||
+        !q.hdp || q.hdp != initial.hdp || t.hdp_flushes != 1 ||
         q.db != initial.db || std::memcmp(&q.grant, &initial.grant, sizeof(q.grant)) ||
         r.code != IoCode::Success || r.nvme_sc || r.nvme_sct || b.count != 1)
         return false;

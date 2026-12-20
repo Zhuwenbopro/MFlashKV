@@ -38,10 +38,21 @@ static int step(char c) {
 }
 enum { hipSuccess, hipDeviceMallocUncached, hipHostRegisterMapped, hipMemcpyHostToDevice,
        hipHostRegisterIoMemory };
-struct hipDeviceProp_t { int warpSize = 64; char gcnArchName[24] = "gfx938:xnack-"; };
+static uint32_t hdp;
+struct hipDeviceProp_t {
+    int warpSize = 64;
+    char gcnArchName[24] = "gfx938:xnack-";
+    uint32_t* hdpMemFlushCntl = &hdp;
+};
 int hipGetDevice(int* d) { *d = current; return 0; }
 int hipDeviceGetPCIBusId(char* s, int, int) { std::strcpy(s, fault == 'B' ? "wrong" : MF_HCU_PCI); return 0; }
-int hipGetDeviceProperties(hipDeviceProp_t*, int) { return 0; }
+int hipGetDeviceProperties(hipDeviceProp_t* p, int) {
+    if (fault == 'Z')
+        p->hdpMemFlushCntl = nullptr;
+    if (fault == 'I')
+        p->hdpMemFlushCntl = reinterpret_cast<uint32_t*>(uintptr_t(&hdp) + 1);
+    return 0;
+}
 int hipExtMallocWithFlags(void** p, size_t n, int flags) {
     assert(n == sizeof(peer) && flags == hipDeviceMallocUncached);
     std::memset(peer, 0xa5, n);
@@ -109,7 +120,8 @@ int main() {
     // Teardown must synchronize, unregister, unmap, STOP, close, free link and HBM.
     const std::string end = "SUNTFLH";
     for (const auto& [where, expected] : std::initializer_list<std::pair<char, const char*>>{
-             {'B', ""}, {'O', "SOSLH"}, {'Q', "SOQSTFLH"}, {'X', "SOQSTFLH"},
+             {'B', ""}, {'Z', ""}, {'I', ""},
+             {'O', "SOSLH"}, {'Q', "SOQSTFLH"}, {'X', "SOQSTFLH"},
              {'A', "SOQASTFLH"}, {'M', "SOQAMSTFLH"}, {'R', "SOQAMRSNTFLH"},
              {'P', "SOQAMRPSUNTFLH"}, {'C', "SOQAMRPCSUNTFLH"}}) {
         fault = where;
@@ -124,6 +136,7 @@ int main() {
         Session s;
         assert(!s.open(10, 64) && s.link() == &image && events == start);
         assert(image.hbm == peer && image.db == reinterpret_cast<uint32_t*>(alias_db));
+        assert(image.hdp == &hdp && !hdp && !image.stats.hdp_flushes);
         assert(image.remaining == 10 && image.poll_limit == 64 && image.grant.policy == MFH_READ_ONLY);
         assert(s.open(10, 64) == -EALREADY);
         fault = where;
@@ -138,7 +151,7 @@ int main() {
     events.clear();
     Session read_only;
     assert(read_only.open(10, 64, MFH_NORMAL) == -EPERM && events.empty());
-    std::puts("HCU SESSION CPU PASS stale_reply=1 setup_failures=8 teardown_stops=4 reuse_denied=1");
+    std::puts("HCU SESSION CPU PASS stale_reply=1 setup_failures=10 teardown_stops=4 reuse_denied=1");
 }
 CPP
 symbols=$(nm -u "$tmp/session")
