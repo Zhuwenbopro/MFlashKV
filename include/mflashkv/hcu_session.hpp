@@ -2,7 +2,7 @@
 #if !HCU_DIRECT || !MF_LAB
 #error "HCU sessions require a direct library and a matching private lab profile"
 #endif
-#include "hcu.hpp"
+#include "hcu_lab.hpp"
 
 namespace mflashkv::hcu {
 // Single process, single owner. Use the same current HIP device throughout.

@@ -1,6 +1,6 @@
 // Stage 5.5 smoke test. All queues, doorbells, simulated media and application
 // pages are private HIP allocations. PRPs and LBAs are compared as numbers only.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include <cstdio>
 #include <cstring>
 

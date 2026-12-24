@@ -1,4 +1,40 @@
-# MFlashKV 海光 HCU 本地 NVMe 读写原型
+# MFlashKV HCU
+
+HCU 后端以 4 KiB 为单位读写 NVMe SSD。每个 IoLink 对应一对独立的 NVMe 提交和完成队列。应用可以在同一批中提交多个本地或远端 Link。公开接口参照 [MiniMax HIP #33](https://github.com/MiniMax-AI/MFlashKV/pull/33)，远端 mlx5 实现来自 [HYGON-AI/MFlashKV-das](https://github.com/HYGON-AI/MFlashKV-das/tree/1382d03584a18be77e75e8a47457eec30a5d7d9d)。
+
+## HCU
+
+从仓库根目录选择构建目标。源码已经放在仓库中，构建时无需联网。
+
+| 命令 | 用途 |
+|---|---|
+| `make hcu DEPTH=1024` | 构建本地和 RoCE 发起端、静态库及示例 |
+| `make hcu-local DEPTH=1024` | 构建只使用本地 SSD 的发起端和示例，免安装 verbs |
+| `make target TRANSPORT=local` | 构建本地 Target 模块和 target_ctl |
+| `make target TRANSPORT=verbs` | 构建带 RoCE 的 Target |
+| `make target-hbm-hcu TRANSPORT=local` | 构建本地 Target 和 HIP HBM 管理程序 |
+| `make target-hbm-hcu TRANSPORT=local KFD=1 MF_SITE_DIR="$MF_SITE_DIR"` | 使用 DTK 驱动的 KFD peer 接口注册 HBM，详见 [KFD 配置](target/README.md#hcu-local-kfd) |
+| `make -C src/hcu read-hbm-mq LOCAL_ONLY=1 DEPTH=1024` | 仅构建四队列 HBM 只读验证程序 |
+| `make test-hcu` | CPU 模拟多队列、完成状态和错误路径 |
+| `make -C src/hcu test-device LOCAL_ONLY=1 DEPTH=1024` | 用 HCU 上的模拟队列验证异常隔离和 HIP Graph，无需 SSD 或 Target |
+| `make test` | 运行完整无盘回归 |
+
+发起端面向 gfx938，默认使用 `HIP_PATH=/opt/dtk`，完整构建还需要 libibverbs 和 libmlx5 的开发文件。默认 DEPTH 为 2048。上表指定 1024 时产物位于 `build/hcu/gfx938/d1024/` 或 `build/hcu-local/gfx938/d1024/`。编译调用方时应使用相同的 `MFLASHKV_IO_DEPTH`。
+
+- [API 和使用约定](API_IOLINK.md) · [数据通路](DESIGN.md) · [Target 配置](target/README.md)
+- [公开头文件](include/mflashkv/hcu.hpp) · [实现](src/hcu/) · [读示例](examples/hcu/read.cc) · [写示例](examples/hcu/write.cc)
+
+## SSD access while the target module is active
+
+Target 独占控制器。仅在可独占的离线实验盘上使用，确认该控制器所有 namespace 的挂载、swap 和其他 I/O 已停止。写示例直接覆盖指定块，可能破坏文件系统。新接口不会继承旧实验驱动的 1 GiB 窗口和命令预算。构建命令不会接管 SSD。
+
+**验证范围**　在 DTK 26.04、gfx938、Linux 4.19 上完成单盘多队列只读验证。KFD 路径的四条 I/O 队列深度分别为 256、512、1024、1024。71 轮共读 272,074 个 4 KiB 页，覆盖 1 GiB 全零窗口，HCU 在设备侧核对结果、SQE 和队列状态。测试时出现两条驱动标为忽略的 NBIO 信息，事后 PCIe AER 和 HCU RAS 错误计数均为零。
+
+后续 [KFD 读写与异常验证](docs/hcu-p0.md) 覆盖单盘和双盘活跃负载、每盘两条队列、16,778 对离散写入读回、HIP Graph 动态计数、真实超时隔离和 WRR 配置回读。未测远端访问、WRR 长期带宽份额和掉电恢复。
+
+## 历史单队列实验
+
+下列记录对应 `/dev/mfhcu` 和 [hcu_lab.hpp](include/mflashkv/hcu_lab.hpp)。旧实验的 `read_submit` 等入口保留在该头文件中。新接口使用 `/dev/mflashkv_target`。两套 Link 与驱动句柄不可混用。
 
 **[5.1 至 5.12 · HCU 直连后端与 Linux 驱动](docs/hcu-direct.md)** 已在 gfx938 上完成单盘、单队列的离散读写验证。Linux 驱动负责控制器接管、KFD peer 映射和停机。HCU 在 HBM 中管理 QID 2 的提交与完成队列，通过 `read_submit`、`read_wait`、`write_submit` 和 `write_wait` 发起 I/O。默认 `make test` 只运行无盘测试。实盘工具需要独立的私有站点配置和外部监护。
 

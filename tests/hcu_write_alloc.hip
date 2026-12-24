@@ -1,5 +1,5 @@
 // Allocation-only check for the ABI 2 scatter client and Session. No MMIO or SSD.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include <cstdio>
 #include <cstring>
 #include <strings.h>

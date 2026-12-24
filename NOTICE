@@ -1,0 +1,31 @@
+MFlashKV NMZ / gfx938 port
+
+Upstream project: MiniMax-AI/MFlashKV
+Upstream repository: https://github.com/MiniMax-AI/MFlashKV.git
+Upstream branch: main
+Upstream commit: d9abc9d4d152347b2ddcc4bfca6352596f69c326
+Upstream copyright: Copyright (c) 2026 MiniMax-AI
+Project license: MIT (see LICENSE)
+
+Hygon contributions to the NMZ port
+
+Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+The following paths include substantive Hygon contributions to code adapted
+from the upstream CUDA backend:
+
+  src/hcu/Makefile: HIP/DTK and host verbs build and link rules
+  src/hcu/batch.hpp, src/hcu/batch_kernels.hip: HIP wavefront batch execution
+  src/hcu/host.cc: HIP memory mappings and mlx5 queue-pair setup and ownership
+  src/hcu/rdma.hpp, src/hcu/queue_dev.hpp: device-driven mlx5 queues and work requests
+
+The device-side mlx5 segment encoding, doorbells and completion polling in
+src/hcu/verbs_dev.hpp are implemented from the mlx5 hardware specification.
+
+HCU integration in this repository
+
+The RoCE path is adapted from HYGON-AI/MFlashKV-das at
+1382d03584a18be77e75e8a47457eec30a5d7d9d. The local link, examples, and target
+are adapted from MiniMax-AI/MFlashKV pull request 33 at
+17bd23b8befd3586bbf8b7a6d8e31025bae010f8. See LICENSE and the individual
+kernel source headers. The upstream paper is not part of this distribution.

@@ -36,7 +36,7 @@
 
 ## 如何接入
 
-公开的 [HCU 接口](../include/mflashkv/hcu.hpp) 保留原有三参 `read_submit` 的分波方式。ABI 3 只读配置、关闭 SQE 调试回读的正式构建提供四参重载 `read_submit(batch, 1, io, window)`。最后一个参数是最大在途请求数，范围 1–1023。对应的 `read_wait(batch, 1, io)` 无需再传窗口大小。以下给出两条非默认流的调用顺序，省略错误分支。事件在计时或捕获前以 `hipEventDisableTiming` 创建。
+公开的 [HCU 接口](../include/mflashkv/hcu_lab.hpp) 保留原有三参 `read_submit` 的分波方式。ABI 3 只读配置、关闭 SQE 调试回读的正式构建提供四参重载 `read_submit(batch, 1, io, window)`。最后一个参数是最大在途请求数，范围 1–1023。对应的 `read_wait(batch, 1, io)` 无需再传窗口大小。以下给出两条非默认流的调用顺序，省略错误分支。事件在计时或捕获前以 `hipEventDisableTiming` 创建。
 
 ```cpp
 // main 上已生成 IoBatch 和页表。一个 Link 同时只允许一对 submit / wait。

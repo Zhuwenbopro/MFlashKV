@@ -1,6 +1,6 @@
 // ABI 2, HBM-only benchmark. No real controller or Session. Synthetic CQEs
 // measure the HCU work only. Full payload inspection runs outside the sample set.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include "mflashkv/detail/hcu_queue.hpp"
 #include "hcu_read_order.h"
 #include <algorithm>

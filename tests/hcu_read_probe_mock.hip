@@ -1,6 +1,6 @@
 // Exercise the ABI 3 read variants with private HBM queues and fake doorbells.
 // There is no Session, SSD or BAR mapping. PRPs are checked only as numbers.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include "hcu_read_variants.hpp"
 #include "hcu_read_order.h"
 #include <algorithm>

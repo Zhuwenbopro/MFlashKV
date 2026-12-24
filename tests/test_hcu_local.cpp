@@ -1,5 +1,5 @@
 // CPU-only conformance tests. All queue, staging and media addresses are process memory.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>

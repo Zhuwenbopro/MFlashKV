@@ -1,5 +1,5 @@
 // Exercise the actual block-wide barriers and lane partition on CPU memory.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include <algorithm>
 #include <barrier>
 #include <cassert>

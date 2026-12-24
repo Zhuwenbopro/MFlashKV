@@ -1,7 +1,7 @@
 // Stage 5.12. A single stream owns QID 2 for the entire load. Requests,
 // validation and a sticky first-error gate are in each captured graph.
 #include "hcu_mix_plan.hpp"
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #if HCU_LOAD_MOCK
 #include "hcu_mix_model.hpp"
 #else

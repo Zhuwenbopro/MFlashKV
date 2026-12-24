@@ -1,6 +1,6 @@
 #pragma once
 // Host-side oracle shared by the supervised HIP reader and an in-memory CPU test.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>

@@ -1,6 +1,6 @@
 // One real sliding reader CTA and one private HBM controller CTA. No Session,
 // device file, real doorbell mapping, or dereference of PRP/bus addresses.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include "hcu_slide.hpp"
 #include "hcu_mock_controller.hpp"
 #include "hcu_read_order.h"

@@ -1,0 +1,86 @@
+# IoLink 和 IoBatch
+
+公共头文件为 [mflashkv/hcu.hpp](include/mflashkv/hcu.hpp)。应用使用 `mflashkv::hcu`、`hipStream_t` 和 [共享描述符](include/mflashkv/batch.hpp)。下面的 11 个函数均由主机调用。前后端的名字和参数请以头文件为准。参考版本 [MiniMax dd5f953](https://github.com/MiniMax-AI/MFlashKV/blob/dd5f95365746e640d414a53e303b31dc27c28cdf/API_IOLINK.md) 的 [HIP 头文件](https://github.com/MiniMax-AI/MFlashKV/blob/dd5f95365746e640d414a53e303b31dc27c28cdf/include/mflashkv/hip.hpp) 提供远端接口。HCU 还提供上游 CUDA 的本地入口 `open_local_link`。
+
+## 接口速查
+
+仅访问本地 SSD 时，打开每条 Link，构造设备上的批描述符，再按需多次提交和完成。结束时同步流、销毁引用这些 Link 的 Graph，再逐条关闭。只编译本地版本时不需要 RDMA 依赖。
+
+| 主机调用 | 场景 | 参数与效果 | 容易出错的地方 |
+|---|---|---|---|
+| `create_context(opts, &ctx)` | RoCE | 从空指针开始，按 GPU 和 HCA 创建 mlx5 上下文与保护域 | 同一上下文上的主机调用由应用串行化 |
+| `register_buffer(ctx, ptr, bytes, &buf)` | RoCE | 给已有设备内存注册 MR，返回 `buf.view` 中的地址、长度和 lkey | 页必须完全位于注册区内，使用与 Link 一致的上下文 |
+| `unregister_buffer(&buf)` | RoCE | 注销 MR 并清理注册句柄 | 先等 DMA 完成并解除 Graph 引用，成功后由应用释放显存 |
+| `prepare_link(ctx, opts, &link, &peer)` | RoCE | 输入 Target 的 endpoint、SSD 编号与块范围，创建 QP 并输出本端 peer，进入 Prepared | 需把 peer 交给 Target 完成连接 |
+| `open_local_link(opts, &link)` | 本地 | 按 GPU、Target 控制器编号和 QID 认领队列，映射门铃及队列资源，返回 Ready 和 `link.device` | 不需要 ctx 或 MR。KFD 路径要求 HBM 管理进程存活 |
+| `activate_link(&link)` | RoCE | Target 确认连接后，将 Prepared 切换到 Ready | 本地 Link 及重复激活均返回 `-EINVAL` |
+| `query_link_state(&link, &state)` | 两者 | 读取主机生命周期 Empty、Prepared、Ready、Closing 或 RecoveryRequired | 不等待 I/O。同步后另查设备上的 `state.fault` |
+| `submit_batches(d_batches, n, stream, op)` | 两者 | 向流提交内核，每条 Link 首次最多发出 `depth - 1` 个 4 KiB 请求 | `op` 为 Read 或 Write。每条 Link 从提交到完成由调用方独占 |
+| `finish_batches(d_batches, n, stream, policy)` | 两者 | 在流中处理完成队列、回填结果并继续剩余请求。读策略默认 Fused | 与提交使用同一组描述符和顺序依赖。返回 0 仅表示入流成功 |
+| `close_link(&link)` | 两者 | 停止使用后释放单条链路资源 | 独占模式下已认领的 QID 不能直接重开。归还 Linux 驱动需要单独停止并卸载 Target |
+| `close_context(&ctx)` | RoCE | 隔离网卡 QP，清理该上下文的 Link 和注册，成功后将指针置空 | 应用保留载荷内存所有权。清理未成功时保留资源，`-EOWNERDEAD` 要求进程退出 |
+
+## Local SSD
+
+使用 `LocalLinkOptions` 设置 `gpu`、`index`、`qid`、`first_block`、`block_count` 和 `timeout_ns`，再调用 `open_local_link(options, &link)`。默认 Target 设备为 `/dev/mflashkv_target`。每个 QID 单独打开，成功后 `link.transport == LinkTransport::Local`，`link.device` 可用于构造批次。
+
+`first_block` 和请求的 `block_id` 均以 4 KiB 为单位。请求使用相对于该 Link 的块号。`block_count == 0` 表示从起点直到 namespace 末尾。请求地址指向 4 KiB 设备内存，`lkey` 为零。使用方必须保证不同写请求的块不重复，读目标不重叠。
+
+独占离线控制器的准备和释放见 [Target 配置](target/README.md)。只在明确可覆盖的实验盘上使用写示例，写操作绕过文件系统。示例参数与上游 HIP 本地模式一致。
+
+```text
+read  --local GPU INDEX QID BLOCK_ID OUTPUT_FILE
+write --local GPU INDEX QID BLOCK_ID INPUT_FILE
+```
+
+## RoCE
+
+1. 用 `ContextOptions` 传入 `gpu` 和 `hca`，调用 `create_context(options, &context)`。目前支持 mlx5。省略 `provider` 时自动选择 mlx5，其他 provider 返回 `-ENOTSUP`。默认在端口 1 查找 RoCEv2 GID，优先选择 IPv4 映射地址。可显式指定扩展字段 `gid_index`、`port` 和 `path_mtu`。如果 HCA 有多个地址，请核对路由。
+2. 在存储端为每个独立 QID 生成 endpoint。把它放入 `LinkOptions.endpoint`，调用 `prepare_link(context, options, &link, &peer)`。通过受控通道将 peer 交回 Target。对端确认连接成功后调用 `activate_link(&link)`。
+3. 使用 `register_buffer(context, ptr, bytes, &buffer)` 注册载荷内存。请求的地址及 `lkey` 来自相应的 `buffer.view`。描述符、计数和结果数组无需注册。每个请求页必须完全落在对应注册范围内。
+4. `nic_queue_depth` 默认 256，取 128 到 32768 之间的 2 的幂。它控制网卡队列，和 NVMe 的 DEPTH 分开配置。大批量离散请求若超出网卡队列容量会停止提交该波，结果为 NotCompleted。
+
+```text
+read  RUN_DIRECTORY GPU HCA BLOCK_ID
+write RUN_DIRECTORY GPU HCA BLOCK_ID INPUT_FILE
+```
+
+## 批量读写
+
+每条 Link 使用一份 `IoBatch{link.device, {d_items, d_count, capacity}, d_results}`。将各描述符放在连续的设备数组内。参数 `n` 是数组中的 Link 数量，设备端 `*d_count` 才是单条 Link 的请求数。同一执行不能重复使用相同 Link。完整构建可混合本地与远端 Link。每次提交指定一种操作。
+
+```cpp
+#include <mflashkv/hcu.hpp>
+
+int enqueue_read(const mflashkv::IoBatch* batches, uint32_t n, hipStream_t stream) {
+    namespace io = mflashkv::hcu;
+    int rc = io::submit_batches(batches, n, stream, mflashkv::Operation::Read);
+    if (rc) return rc;
+    return io::finish_batches(batches, n, stream, io::ReadPolicy::Pipelined);
+}
+```
+
+将操作改成 `Operation::Write` 即可提交写请求。普通写使用 FUA。完成函数的可选读策略默认为 Fused。本地两种策略均按成功 CQE 搬运，RoCE 分别走合并读取和先取 CQ 的路径。完整示例见 [common.hpp](examples/hcu/common.hpp)、[read.cc](examples/hcu/read.cc) 和 [write.cc](examples/hcu/write.cc)。
+
+## HIP Graph 和动态请求数
+
+1. 在捕获前打开所有 Link，分配固定地址的 `d_batches`、`d_items`、`d_count` 和 `d_results`。捕获 `enqueue_read` 中的两次入流，实例化一次。写操作另捕获一张图。
+2. 保持图中的 `n`、操作类型和读策略不变。在每次回放前按流顺序更新各条 Link 的请求及设备侧 `*d_count`。设为 0 可跳过这一条 Link。提交到完成之间不能改动请求和计数。
+3. 例如四条 Link 的计数可以从 `{67, 131, 0, 0}` 变为 `{1023, 1024, 1025, 1041}`。深度 1024 时，2048 个请求自动分为 1023、1023、2 三波。容量必须足以覆盖实际请求。
+4. 等流或事件完成后检查逐请求结果。超时从发布每波命令开始，首波计入两次内核之间的计算和等待时间。捕获失败时结束捕获，丢弃无效图。
+
+## 状态与释放
+
+主机函数返回 0 表示调用成功，失败返回负 errno。提交和完成函数只负责入流。保持描述符、计数、源页和注册有效，等流或事件完成后检查各自的 `results[i]` 和设备端 `state.fault`。
+
+| IoCode | 含义 |
+|---|---|
+| Pending | 在途请求 |
+| Success | 成功，等待流依赖完成后可用 |
+| NvmeError | 设备报错，检查 nvme_sct、nvme_sc |
+| TransportError | 超时、异常 CQE、网卡错误或已故障的 Link |
+| NotCompleted | 未提交或未完成，包括超容量或前一波失败后跳过的请求 |
+
+仅消费 `Success` 的读页。超容量时整条 Link 的这批请求被拒绝，只更新容量内的结果。非法请求会拒绝所在波。NVMe 返回错误时保留其他成功项，跳过后续波，链路仍可用。超时或 CQE 损坏会置位 `state.fault`，已确认的成功项保留，当前波中仍在途的请求变成 `TransportError`。停止使用故障链路，禁止把未确认的写当作未落盘而直接重试。其他 Link 各自独立。
+
+`query_link_state` 返回主机侧生命周期。停止提交并释放引用该链路的 Graph 后，使用 `close_link` 释放本地 Link。远端可先调用 `unregister_buffer` 和 `close_link`，或用 `close_context` 统一释放。清理失败时保留相关内存，若返回 `kProcessExitRequired` 则按后端约定退出进程。最后单独停止 Target。旧实验驱动的 `Session` 不参与以上流程。

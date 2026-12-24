@@ -1,6 +1,6 @@
 // Run only against a simulated namespace in private HBM. No controller, BAR or driver setup.
 #include <hip/hip_runtime.h>
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>

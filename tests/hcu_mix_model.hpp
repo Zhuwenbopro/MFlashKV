@@ -1,7 +1,7 @@
 #pragma once
 // Stage 5.11. Private HIP buffers stand in for SQ/CQ, doorbells and the
 // entire namespace window. Never map or dereference any DMA address.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include <bitset>
 #include <cstdio>
 #include <cstring>

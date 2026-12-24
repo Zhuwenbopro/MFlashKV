@@ -1,4 +1,25 @@
-# The default target never opens a device.
+# Like the upstream backends, build the initiator and the target from here.
+.DEFAULT_GOAL := help
+.PHONY: help hcu hcu-local target target-hbm target-hbm-hip target-hbm-hcu
+help:
+	@echo "make hcu [DEPTH=2048]          Build HCU local + mlx5 RoCE and examples"
+	@echo "make hcu-local                 Build HCU local only, without verbs"
+	@echo "make target TRANSPORT=local    Build the local NVMe target and target_ctl"
+	@echo "make target TRANSPORT=verbs    Build the local + RoCE NVMe target"
+	@echo "make target-hbm-hcu            Build the target and HIP HBM owner"
+	@echo "make test                      Run CPU tests without devices"
+
+hcu hcu-local:
+	$(MAKE) -C src/hcu $(if $(filter hcu-local,$@),LOCAL_ONLY=1) $(if $(BUILD),BUILD="$(abspath $(BUILD))")
+
+target:
+	$(MAKE) -C target
+target-hbm:
+	$(MAKE) -C target hbm
+target-hbm-hip target-hbm-hcu:
+	$(MAKE) -C target hbm-hip
+
+# Historical experiments and offline tests.
 .PHONY: test sim lab check-site rw-sim session-sim rw-lab
 HIPCC ?= hipcc
 HIPFLAGS ?= -std=c++17 -O2 -Wall -Wextra --offload-arch=gfx938
@@ -8,6 +29,10 @@ test: hcu-test
 	bash tests/host_check.sh
 	bash tests/site_check.sh
 	python3 -B tests/test_window.py
+
+.PHONY: test-hcu
+test-hcu:
+	$(MAKE) -C src/hcu test
 
 sim:
 	mkdir -p build
@@ -41,7 +66,7 @@ rw-lab: check-site
 # Standalone v1. The simulated endpoint never loads the historical lab drivers.
 .PHONY: hcu-test hcu-lib hcu-graph hcu-graph-debug
 HCU_HEADERS := $(wildcard include/mflashkv/*.hpp include/mflashkv/detail/*.hpp)
-hcu-test:
+hcu-test: test-hcu
 	bash tests/hcu_check.sh
 	bash tests/hcu_abi_check.sh
 	bash tests/hcu_session_check.sh

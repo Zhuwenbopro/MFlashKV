@@ -1,4 +1,7 @@
 /build/
+/target/target_ctl
+/target/target_hbm
+/target/target_hbm_hip
 **/mf_site.h
 **/hycu_peer.h
 *.symvers

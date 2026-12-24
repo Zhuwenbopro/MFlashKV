@@ -1,6 +1,6 @@
 // Host launchers are enqueue-only. Capture submit and wait on the same stream
 // or provide an explicit event/graph edge, exactly as with upstream IoBatch.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include "mflashkv/detail/hcu_queue.hpp"
 #include <cerrno>
 

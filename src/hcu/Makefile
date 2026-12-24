@@ -1,0 +1,60 @@
+ROOT := ../..
+HIP_PATH ?= /opt/dtk
+HIPCC ?= $(HIP_PATH)/bin/hipcc
+ARCH ?= gfx938
+DEPTH ?= 2048
+empty :=
+space := $(empty) $(empty)
+ifeq ($(origin BUILD),undefined)
+BUILD := $(ROOT)/build/$(if $(filter 1,$(LOCAL_ONLY)),hcu-local,hcu)/$(subst $(space),+,$(strip $(ARCH)))/d$(DEPTH)
+else ifeq ($(LOCAL_ONLY),1)
+override BUILD := $(BUILD)/hcu-local
+endif
+override CPPFLAGS += -I$(ROOT)/include -DMFLASHKV_IO_DEPTH=$(DEPTH) -I$(HIP_PATH)/include -D__HIP_PLATFORM_AMD__
+CXXFLAGS += -std=c++17 -O2 -Wall -Wextra -fPIC -MMD -MP
+HIPFLAGS := $(addprefix --offload-arch=,$(ARCH)) -DHIP_ENABLE_WARP_SYNC_BUILTINS
+HOST_LIBS := -L$(HIP_PATH)/lib -Wl,-rpath,$(HIP_PATH)/lib -lamdhip64
+OBJECTS := $(addprefix $(BUILD)/,local_host.o batch_kernels.o)
+ifeq ($(LOCAL_ONLY),1)
+override CPPFLAGS += -DMFLASHKV_HCU_LOCAL_ONLY
+else
+OBJECTS += $(BUILD)/host.o
+HOST_LIBS += -libverbs -lmlx5
+endif
+EXAMPLES := $(addprefix $(BUILD)/,read write local_latency)
+
+.PHONY: all test
+all: $(BUILD)/libmflashkv_hcu.a $(EXAMPLES)
+# Build only. The opt-in test requires an HBM target and a known zero-filled window.
+.PHONY: read-hbm-mq
+read-hbm-mq: $(BUILD)/read_hbm_mq
+# Opt-in device regression. All rings, doorbells and payloads are in HIP allocations.
+.PHONY: test-device
+test-device: $(BUILD)/device_regression
+	timeout 60 $<
+$(BUILD)/read_hbm_mq $(BUILD)/device_regression: $(BUILD)/%: $(ROOT)/tests/hcu/%.hip $(BUILD)/libmflashkv_hcu.a Makefile
+	$(HIPCC) -x hip $(CPPFLAGS) $(CXXFLAGS) $(HIPFLAGS) $< -x none $(BUILD)/libmflashkv_hcu.a $(LDFLAGS) $(HOST_LIBS) $(LDLIBS) -o $@
+$(BUILD):
+	mkdir -p $@
+$(BUILD)/%.o: %.cc Makefile | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+$(BUILD)/%.o: %.hip Makefile | $(BUILD)
+	$(HIPCC) -x hip $(CPPFLAGS) $(CXXFLAGS) $(HIPFLAGS) -c $< -o $@
+$(BUILD)/%.o: $(ROOT)/examples/hcu/%.cc Makefile | $(BUILD)
+	$(HIPCC) -x hip $(CPPFLAGS) $(CXXFLAGS) $(HIPFLAGS) -c $< -o $@
+$(BUILD)/libmflashkv_hcu.a: $(OBJECTS)
+	$(RM) $@
+	$(AR) rcs $@ $^
+$(EXAMPLES): $(BUILD)/%: $(BUILD)/%.o $(BUILD)/libmflashkv_hcu.a
+	$(HIPCC) $(HIPFLAGS) $(LDFLAGS) $^ $(HOST_LIBS) $(LDLIBS) -o $@
+
+# Run the device scheduling code against RAM queues without a HIP installation.
+TESTFLAGS := -I$(ROOT)/tests/hcu -I$(ROOT)/include -I. -DMFLASHKV_IO_DEPTH=$(DEPTH) \
+             -std=c++20 -pthread -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas
+test: | $(BUILD)
+	$(CC) -I$(ROOT)/include -std=gnu11 -Wall -Wextra -Werror -fsyntax-only $(ROOT)/target/target_ctl.c
+	$(CXX) $(TESTFLAGS) -DMFLASHKV_CPU_TEST -DMFLASHKV_HCU_LOCAL_ONLY -x c++ -fsyntax-only batch_kernels.hip
+	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/queues.cpp -o $(BUILD)/queues
+	timeout 60 $(BUILD)/queues
+
+-include $(wildcard $(BUILD)/*.d)

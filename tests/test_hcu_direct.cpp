@@ -1,6 +1,6 @@
 // CPU only. The direct transport sees synthetic DMA addresses and a private
 // doorbell page. Only the independent controller below may publish a CQE.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>

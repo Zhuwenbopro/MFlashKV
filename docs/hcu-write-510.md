@@ -54,7 +54,7 @@ Normal 和 BatchFlush 四档的分组版最大耗时均低于同组对齐版最�
 
 ## 可用性与错误处理
 
-- [公开接口](../include/mflashkv/hcu.hpp)保留 `write_submit` 和 `write_wait`。二者只负责入流。同一 Link 只允许一条有序链，跨流必须显式建立依赖。队深 1024，每波最多 1023 页，CID 对 65535 取模。源页、描述符、计数、结果数组均需保持有效至等待内核结束。应用在流同步成功、`link.fault == None` 且状态均成功后才发布该批 KV 副本。
+- [公开接口](../include/mflashkv/hcu_lab.hpp)保留 `write_submit` 和 `write_wait`。二者只负责入流。同一 Link 只允许一条有序链，跨流必须显式建立依赖。队深 1024，每波最多 1023 页，CID 对 65535 取模。源页、描述符、计数、结果数组均需保持有效至等待内核结束。应用在流同步成功、`link.fault == None` 且状态均成功后才发布该批 KV 副本。
 - [队列](../include/mflashkv/detail/hcu_queue.hpp)检查 QID、Phase、CID、重复完成和 SQHD。写完成的 SQHD 必须已越过对应命令且不超过本波末尾。写或 Flush 返回错误会锁存 `WriteError`，停止后续波并拦住已排队的下一批。错误完成保留 SC/SCT。批末要求没有满足时，BatchFlush 已成功写入的页也不能报成功，未提交页保持 `NotCompleted`。失败可能伴随部分页面已经写入，应用不能盲目重试。
 - [会话](../src/hcu_session.hip)按设备时钟频率设置 ABI 2 每波写的 5 秒期限，含首波已敲门到等待内核开始的间隔。部分完成不延长期限。独立 Flush 单独计时，连续空轮询上限也有效。超过期限可能已有写入实际完成。外部监护在批与批之间许可，无法强行中断已在执行的整批。故障后停止使用链路，按 [停机约定](hcu-direct.md)确认 STOP，不能确认时保留资源。
 - 分组写用于显式启用 `MFH_STRESS_1G` 的 ABI 2 直连常规版。指定 `-DHCU_WRITE_HIP_BASELINE=1` 可构建对齐版。ABI 1 仍为 8 MiB，ABI 3 仍只读。ABI 2 的 Link 新增计时状态，C++ 启动符号使用 `direct_rw_v3`，调用方、Session 与设备库必须一起重编。Linux 驱动 ABI 不变。

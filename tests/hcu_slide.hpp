@@ -2,7 +2,7 @@
 // Stages 5.7 and 5.8, test kernels only. Adapted from MiniMax-AI/MFlashKV 17bd23b,
 // examples/hip/local_latency.cc (LICENSES/MiniMax-AI-MIT.txt).
 // A single CTA owns the QID. A slot is recyclable only after its copy barrier.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include "mflashkv/detail/hcu_queue.hpp"
 
 // Rebuild the R1 baseline with -DS57_COPY_R1=1. In this kernel DTK can

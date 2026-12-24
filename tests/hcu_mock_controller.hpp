@@ -1,6 +1,6 @@
 #pragma once
 // Synthetic controller used by the 5.8 and 5.9 private HBM tests only.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 
 namespace hcu_mock {
 using namespace mflashkv;

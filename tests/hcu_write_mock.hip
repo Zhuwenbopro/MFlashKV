@@ -1,6 +1,6 @@
 // ABI 2 write fault tests. All queues and doorbells are HIP allocations.
 // The model never dereferences a PRP, maps a BAR or opens a storage device.
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #include <cstdio>
 #include <cstring>
 #include <memory>

@@ -17,7 +17,7 @@
 
 ## 调用约定
 
-在 HIP 编译单元中包含 [mflashkv/hcu.hpp](../include/mflashkv/hcu.hpp)。保留 [HIP #33](https://github.com/MiniMax-AI/MFlashKV/pull/33) 的 `IoBatch`、`IoRequest`、`RequestView` 和 `IoStatus` 布局。四个入口返回 0 表示成功入流。以下函数假设设备描述符已就绪。
+在 HIP 编译单元中包含 [mflashkv/hcu_lab.hpp](../include/mflashkv/hcu_lab.hpp)。保留 [HIP #33](https://github.com/MiniMax-AI/MFlashKV/pull/33) 的 `IoBatch`、`IoRequest`、`RequestView` 和 `IoStatus` 布局。四个入口返回 0 表示成功入流。以下函数假设设备描述符已就绪。
 
 ```cpp
 int enqueue_read(const mflashkv::IoBatch* batches, uint32_t links, hipStream_t stream) {

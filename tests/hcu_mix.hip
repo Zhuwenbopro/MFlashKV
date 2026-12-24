@@ -1,7 +1,7 @@
 // 5.11. One live Link, two reusable HIP graphs, serial replay with new
 // descriptors every time. Only the supervised build links Session.
 #include "hcu_mix_plan.hpp"
-#include "mflashkv/hcu.hpp"
+#include "mflashkv/hcu_lab.hpp"
 #if HCU_MIX_MOCK
 #include "hcu_mix_model.hpp"
 #else
