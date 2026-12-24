@@ -19,4 +19,4 @@ KFD 模式下，`target_hbm_hip` 为每条队列分配一块非缓存 HBM。SSD 
 
 本地使用 [HIP #33](https://github.com/MiniMax-AI/MFlashKV/pull/33) 的 Target 协议。HCU 在写 SQ 门铃前刷新 HDP，SSD 对暂存槽执行 DMA。远端使用 [MFlashKV-das](https://github.com/HYGON-AI/MFlashKV-das/tree/1382d03584a18be77e75e8a47457eec30a5d7d9d/src/nmz) 的设备侧 mlx5 操作。远端的命令和数据从 RNIC 送达 Target，SSD 依旧由目标机的控制器管理。
 
-[CPU 测试](tests/hcu/queues.cpp) 使用内存队列和预置 CQE，每个模拟执行块含 64 个线程，各块依次运行。它覆盖提交和完成逻辑，不能验证真实 DMA 可见性、多个执行块并发、网卡通信或设备吞吐。历史 [单队列实盘记录](docs/hcu-direct.md) 使用不同的驱动接口。
+[CPU 测试](tests/hcu/queues.cpp) 使用内存队列和预置 CQE，每个模拟执行块含 64 个线程，各块依次运行。它覆盖提交和完成逻辑，不能验证真实 DMA 可见性、多个执行块并发、网卡通信或设备吞吐。历史 [单队列实盘记录](legacy/docs/hcu-direct.md) 使用不同的驱动接口。
