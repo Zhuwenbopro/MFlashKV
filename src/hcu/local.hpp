@@ -6,11 +6,11 @@
 #include "mflashkv/hcu_link.hpp"
 
 namespace mflashkv::hcu::detail::local {
-// The 64-lane HCU finish block copies two staging slots at a time.
+// The slot index is relative to the current wave, independent of SQ wrap.
 __device__ inline uint8_t* slot_address(const DeviceLink* q, uint32_t slot) {
     return reinterpret_cast<uint8_t*>(q->remote.memory.data.addr) + size_t(slot) * kBlockBytes;
 }
-// All lanes call this together. The application page can begin at any byte address.
+// One group copies one page. The application page can begin at any byte address.
 // A load from a staging slot is a round trip to host memory, so a lane issues all
 // of its loads before it waits for any: the round trips of one page then overlap.
 __device__ inline void copy_page(const Lanes& L, uint8_t* dst, const uint8_t* src) {
@@ -55,6 +55,7 @@ __device__ inline uint64_t cqe_word(const nvme::Completion* cqe) {
 }
 
 // Request i of a wave uses staging slot i. On rejection no command has been written.
+template <bool Grouped = false>
 __device__ inline bool submit_local(DeviceLink* q, const Lanes& L, Operation op, const IoRequest* req,
                                     uint32_t n, IoStatus* results) {
     const auto& nv = q->remote.nvme;
@@ -64,9 +65,15 @@ __device__ inline bool submit_local(DeviceLink* q, const Lanes& L, Operation op,
     if (any(L, bad) || q->state.fault)
         return false;
     const bool write = op == Operation::Write;
-    if (write)
+    if constexpr (Grouped) {
+        // Each group owns its slot until the CTA has finished staging the wave.
+        const Lanes page{L.rank % kLanes, kLanes, L.shared};
+        for (uint32_t i = L.rank / kLanes; i < n; i += L.size / kLanes)
+            copy_page(page, slot_address(q, i), req[i].address);
+    } else if (write) {
         for (uint32_t i = 0; i < n; ++i)
             copy_page(L, slot_address(q, i), req[i].address);
+    }
     auto* sq = reinterpret_cast<nvme::Command*>(q->remote.memory.sq.addr);
     const uint32_t sq_tail = q->state.nvme.sq_tail;
     const uint16_t cid = q->state.nvme.next_cid;
@@ -79,6 +86,12 @@ __device__ inline bool submit_local(DeviceLink* q, const Lanes& L, Operation op,
         results[i] = {IoCode::Pending, 0, 0, 0};
     }
     sync();
+    if constexpr (Grouped) {
+        // All hardware waves must publish their data and SQEs before the
+        // leader flushes HDP and rings the SQ doorbell.
+        __threadfence_system();
+        sync();
+    }
     if (!L.rank) {
         const uint32_t tail = nvme::ring_advance(sq_tail, n, nv.depth);
         publish_sq(q, tail);

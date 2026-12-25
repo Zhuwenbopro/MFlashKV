@@ -17,6 +17,8 @@
 | `query_link_state(&link, &state)` | 两者 | 读取主机生命周期 Empty、Prepared、Ready、Closing 或 RecoveryRequired | 不等待 I/O。同步后另查设备上的 `state.fault` |
 | `submit_batches(d_batches, n, stream, op)` | 两者 | 向流提交内核，每条 Link 首次最多发出 `depth - 1` 个 4 KiB 请求 | `op` 为 Read 或 Write。每条 Link 从提交到完成由调用方独占 |
 | `submit_write_batches(d_batches, n, stream, policy)` | 本地，RoCE 仅支持 Fua | 选用 Normal、Fua 或 BatchFlush 写入 | 每条非空 Link 独立完成，仍需调用 `finish_batches` |
+| `submit_grouped_writes(d_batches, n, stream, policy)` | 本地 | 每条 Link 由一个 512 线程 CTA 分组搬运并提交首波写入 | 三种写策略均可使用，须配对调用 `finish_grouped_writes` |
+| `finish_grouped_writes(d_batches, n, stream)` | 本地 | 回收完成项，分组搬运并提交后续波，按策略等待 Flush | 与提交使用同一组描述符，保持流顺序或显式依赖 |
 | `finish_batches(d_batches, n, stream, policy)` | 两者 | 在流中处理完成队列、回填结果并继续剩余请求。读策略默认 Fused | 与提交使用同一组描述符和顺序依赖。返回 0 仅表示入流成功 |
 | `read_windowed_batches(d_batches, n, stream, window)` | 本地 HBM | 一个内核完成首次提交、回收、补发和排空 | 每条 Link 独占一个 QID，读完后直接检查结果，无须调用 `finish_batches` |
 | `close_link(&link)` | 两者 | 停止使用后释放单条链路资源 | 独占模式下已认领的 QID 不能直接重开。归还 Linux 驱动需要单独停止并卸载 Target |
@@ -86,6 +88,25 @@ int enqueue_write(const mflashkv::IoBatch* batches, uint32_t n, hipStream_t stre
 BatchFlush 按非空 `IoBatch` 发一次 Flush。例如队深 1024 时，16,384 个请求分 17 波，最后仅追加一条 Flush。两条队列各有一个非空描述符时各发一条，即使它们属于同一命名空间。Flush 不提供跨队列原子性。它使用独立的 CID 和超时，计入 `nvme_submitted` 和相应门铃计数，不增加数据波数 `batches`。发布 SQ 前的 HDP 刷新用于让 SSD 看见命令和数据，无法替代 NVMe Flush。
 
 若有数据波失败或后续波被拒绝，BatchFlush 跳过 Flush，保留具体数据错误和未发请求的状态，将已成功的页改为 `TransportError`。Flush 返回 NVMe 错误时，整批返回该错误的 SC/SCT。Flush 超时或完成项损坏时，整批返回 `TransportError`。BatchFlush 中的数据或 Flush 设备错误会置位 `state.fault`。部分写可能已经生效，不能据此推断原值仍在。
+
+## 本地分组写入
+
+下例将两条独立本地队列的写请求提交到同一个 HIP 流。`batches[0]` 和 `batches[1]` 分别引用独占不同 QID 的设备 Link。单队列时将两次调用的数量都改为 1。
+
+```cpp
+int enqueue_two_writes(const mflashkv::IoBatch* batches, hipStream_t stream) {
+    namespace io = mflashkv::hcu;
+    int rc = io::submit_grouped_writes(batches, 2, stream, io::WritePolicy::BatchFlush);
+    if (rc) return rc;
+    return io::finish_grouped_writes(batches, 2, stream);
+}
+```
+
+两个函数都只向流中提交工作。每个内核启动 `n` 个 CTA，每个 CTA 的 512 个线程分成 16 组，每组 32 个线程协作搬运一页 4 KiB 数据。第 `g` 组负责当前波的第 `g`、`g + 16`、`g + 32` 等页。所有线程完成数据与 SQE 写入并执行系统栅栏后，线程 0 刷新 HDP 并敲 SQ 门铃。
+
+首波由提交内核发出，完成内核在上一波排空后复用槽位，按同一方式发出下一波。队深 1024 时，单队列 64 MiB 需要 17 波。BatchFlush 在所有数据波成功后只追加一次 Flush，双队列则各自完成并刷新。提交和完成之间保持请求、计数、源页和描述符有效且不变，等流或事件完成后再检查逐页状态。
+
+分组写只接受本地 Link。即使选择 Fua，RoCE 描述符也不发命令，健康链路容量内的请求返回 `NotCompleted`。其余策略语义和失败处理见[本地写入策略](#本地写入策略)。普通 64 线程写入及 RoCE 写入仍使用原接口。
 
 ## 本地 HBM 滑窗读
 

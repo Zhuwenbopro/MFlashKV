@@ -24,7 +24,9 @@ HCU 后端以 4 KiB 为单位读写 NVMe SSD。每个 IoLink 对应一对独立�
 - [API 和使用约定](API_IOLINK.md) · [数据通路](DESIGN.md) · [Target 配置](target/README.md)
 - [公开头文件](include/mflashkv/hcu.hpp) · [实现](src/hcu/) · [读示例](examples/hcu/read.cc) · [写示例](examples/hcu/write.cc)
 
-本地写入可用 [`submit_write_batches`](API_IOLINK.md#本地写入策略) 选择 Normal、Fua 或 BatchFlush。原有 `submit_batches(..., Operation::Write)` 继续为每条写命令设置 FUA。所有写入都要调用 `finish_batches`，在流完成后检查逐页结果。
+本地写入可用 [`submit_write_batches`](API_IOLINK.md#本地写入策略) 选择 Normal、Fua 或 BatchFlush。原有 `submit_batches(..., Operation::Write)` 继续为每条写命令设置 FUA。这两种提交方式都用 `finish_batches` 完成。
+
+批量写入还可以使用 [`submit_grouped_writes` 和 `finish_grouped_writes`](API_IOLINK.md#本地分组写入)。每条本地队列用 512 个线程分组搬运，每次最多并行处理 16 页，支持相同的三种写入策略。两种路径都要等流完成后检查逐页结果。
 
 ## SSD access while the target module is active
 

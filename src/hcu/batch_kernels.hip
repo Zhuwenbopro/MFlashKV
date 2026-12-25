@@ -12,9 +12,9 @@
 
 namespace mflashkv::hcu {
 namespace {
-__global__ void issue(const IoBatch* batches, Operation op, WritePolicy policy) {
+template <class Group>
+__device__ inline void issue_impl(const IoBatch* batches, Operation op, WritePolicy policy, const Group& lanes) {
     const auto b = batches[blockIdx.x];
-    const auto lanes = detail::group();
     auto* q = static_cast<DeviceLink*>(b.link);
     const uint32_t count = *b.requests.count;
     const uint32_t wave = nvme::wave_size(count, q->remote.nvme.depth);
@@ -33,10 +33,10 @@ __global__ void issue(const IoBatch* batches, Operation op, WritePolicy policy) 
         b.results[i] = {code, 0, 0, 0};
 }
 
-template <bool Pipelined> __global__ void finish(const IoBatch* batches) {
+template <bool Pipelined, class Group>
+__device__ inline void finish_impl(const IoBatch* batches, const Group& lanes) {
     __shared__ uint32_t seen[(kQueueDepth + 31) / 32];
     const auto b = batches[blockIdx.x];
-    const auto lanes = detail::group();
     auto* q = static_cast<DeviceLink*>(b.link);
     SubmitState wave = q->state.submit;
     if (!wave.count)
@@ -87,12 +87,47 @@ template <bool Pipelined> __global__ void finish(const IoBatch* batches) {
     }
 }
 
+__global__ void issue(const IoBatch* batches, Operation op, WritePolicy policy) {
+    issue_impl(batches, op, policy, detail::group());
+}
+
+template <bool Pipelined> __global__ void finish(const IoBatch* batches) {
+    finish_impl<Pipelined>(batches, detail::group());
+}
+
+#ifdef MFLASHKV_CPU_TEST
+constexpr uint32_t kWriteThreads = 64; // RAM harness has a 64-party barrier.
+#else
+constexpr uint32_t kWriteThreads = 512;
+#endif
+static_assert(kWriteThreads % detail::local::kLanes == 0);
+
+#if defined(__HIP__)
+__launch_bounds__(kWriteThreads)
+#endif
+__global__ void issue_grouped(const IoBatch* batches, WritePolicy policy) {
+    __shared__ detail::local::Scratch scratch;
+    issue_impl(batches, Operation::Write, policy, detail::local::group(&scratch));
+}
+
+#if defined(__HIP__)
+__launch_bounds__(kWriteThreads)
+#endif
+__global__ void finish_grouped(const IoBatch* batches) {
+    __shared__ detail::local::Scratch scratch;
+    finish_impl<false>(batches, detail::local::group(&scratch));
+}
+
 #if defined(__HIP__)
 __launch_bounds__(512)
 #endif
 __global__ void windowed_read(const IoBatch* batches, uint32_t window) {
     __shared__ detail::local::WindowScratch scratch;
     detail::local::read_window(batches[blockIdx.x], window, scratch);
+}
+
+bool valid_write_policy(WritePolicy policy) {
+    return policy == WritePolicy::Normal || policy == WritePolicy::Fua || policy == WritePolicy::BatchFlush;
 }
 
 int launch_status(hipError_t e) {
@@ -142,9 +177,27 @@ int submit_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, Opera
 int submit_write_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, WritePolicy policy) {
     if (!n)
         return 0;
-    if (!batches || (policy != WritePolicy::Normal && policy != WritePolicy::Fua && policy != WritePolicy::BatchFlush))
+    if (!batches || !valid_write_policy(policy))
         return -EINVAL;
     hipLaunchKernelGGL(issue, dim3(n), dim3(64), 0, stream, batches, Operation::Write, policy);
+    return launch_status(hipGetLastError());
+}
+
+int submit_grouped_writes(const IoBatch* batches, uint32_t n, hipStream_t stream, WritePolicy policy) {
+    if (!n)
+        return 0;
+    if (!batches || !valid_write_policy(policy))
+        return -EINVAL;
+    hipLaunchKernelGGL(issue_grouped, dim3(n), dim3(kWriteThreads), 0, stream, batches, policy);
+    return launch_status(hipGetLastError());
+}
+
+int finish_grouped_writes(const IoBatch* batches, uint32_t n, hipStream_t stream) {
+    if (!n)
+        return 0;
+    if (!batches)
+        return -EINVAL;
+    hipLaunchKernelGGL(finish_grouped, dim3(n), dim3(kWriteThreads), 0, stream, batches);
     return launch_status(hipGetLastError());
 }
 

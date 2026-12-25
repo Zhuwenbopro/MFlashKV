@@ -26,6 +26,11 @@ struct Fixture {
     Ring q[2];
     IoBatch batches[2];
 };
+template <unsigned Depth> struct SingleFixture {
+    TestRing<Depth> ring;
+    IoBatch batch;
+    alignas(16) uint8_t unaligned[kBlockBytes + 1];
+};
 
 const char* test = "launch";
 #define CHECK(e) do { if (!(e)) { \
@@ -60,14 +65,62 @@ template <unsigned Depth> void init_ring(TestRing<Depth>& a, TestRing<Depth>* p,
     return;
 }
 
+// First exercise 16 page groups plus one page, then fill the queue so the
+// Flush wraps the doorbells. Request 16 uses an unaligned source in both cases.
+void test_grouped_write() {
+    constexpr unsigned depth = io::kQueueDepth;
+    using Full = SingleFixture<depth>;
+    Full* d = nullptr;
+    test = "grouped BatchFlush copy";
+    HIP(hipMalloc(reinterpret_cast<void**>(&d), sizeof(*d)));
+    for (unsigned n : {17u, depth - 1}) {
+        auto h = std::make_unique<Full>();
+        auto& a = h->ring;
+        auto* p = &d->ring;
+        init_ring(a, p, 0);
+        h->batch = {&p->link, {p->requests, &p->count, depth}, p->results};
+        a.count = n;
+        std::memset(a.slots, 0xa5, sizeof(a.slots));
+        for (unsigned i = 0; i < n; ++i) {
+            const unsigned src = n - 1 - i;
+            for (unsigned b = 0; b < kBlockBytes; ++b)
+                a.pages[src][b] = uint8_t(((b & 1) ? src >> 8 : src) ^ (b * 17 + (b >> 8)));
+            a.requests[i] = {src, p->pages[src], 0};
+        }
+        std::memcpy(h->unaligned + 1, a.pages[a.requests[16].block_id], kBlockBytes);
+        a.requests[16].address = d->unaligned + 1;
+        HIP(hipMemcpy(d, h.get(), sizeof(*d), hipMemcpyHostToDevice));
+        CHECK(!io::submit_grouped_writes(&d->batch, 1, nullptr, io::WritePolicy::BatchFlush));
+        CHECK(!io::finish_grouped_writes(&d->batch, 1, nullptr));
+        HIP(hipDeviceSynchronize());
+        HIP(hipMemcpy(h.get(), d, sizeof(*d), hipMemcpyDeviceToHost));
+        const auto& stats = a.link.statistics;
+        CHECK(!a.link.state.fault && !a.link.state.submit.count && !stats.failures);
+        CHECK(stats.batches == 1 && stats.nvme_submitted == n + 1 && !stats.data_reads);
+        CHECK(stats.sq_doorbells == 2 && stats.cq_doorbells == 2);
+        CHECK(a.sqdb == (n + 1) % depth && a.cqdb == a.sqdb);
+        CHECK(a.link.state.nvme.cq_phase == unsigned(n + 1 < depth));
+        const auto* sq = a.storage.nvme_sq_staging;
+        for (unsigned i = 0; i < n; ++i) {
+            CHECK(a.results[i].code == IoCode::Success);
+            CHECK(sq[i].opcode == nvme::kWrite && !sq[i].control && sq[i].cid == i);
+            CHECK(sq[i].prp1 == a.link.remote.memory.data_dma[i] && sq[i].slba == 8 * (n - 1 - i));
+            CHECK(!std::memcmp(a.slots[i], a.pages[n - 1 - i], kBlockBytes));
+        }
+        CHECK(sq[n].opcode == nvme::kFlush && sq[n].cid == n && !sq[n].prp1);
+        CHECK(a.results[n].code == IoCode::NotCompleted);
+        for (auto byte : a.slots[n])
+            CHECK(byte == 0xa5);
+    }
+    HIP(hipFree(d));
+    std::puts("PASS grouped BatchFlush full-page staging, unaligned input, tail guard and wraparound");
+}
+
 // With 512 lanes, a full 1023-entry prefix takes two passes over the CQ.
 // The seen bitmap must span both passes, including positions 0 and 512.
 template <unsigned Depth> void test_full_window() {
     constexpr unsigned n = Depth - 1;
-    struct LargeFixture {
-        TestRing<Depth> ring;
-        IoBatch batch;
-    };
+    using LargeFixture = SingleFixture<Depth>;
     LargeFixture* d = nullptr;
     test = "window 1023";
     HIP(hipMalloc(reinterpret_cast<void**>(&d), sizeof(*d)));
@@ -269,6 +322,31 @@ int main() {
     }
     std::puts("PASS write policies, Flush status propagation and peer isolation");
 
+    reset("grouped write validation before staging");
+    h->q[0].count = D - 1;
+    h->q[0].requests[D - 2].block_id = D;
+    h->q[1].link.transport = io::LinkTransport::RoCE;
+    for (auto& a : h->q) {
+        std::memset(a.slots, 0xa5, sizeof(a.slots));
+        for (auto& result : a.results)
+            result.code = IoCode::Success;
+    }
+    upload();
+    CHECK(!io::submit_grouped_writes(d->batches, 2, nullptr, io::WritePolicy::BatchFlush));
+    CHECK(!io::finish_grouped_writes(d->batches, 2, nullptr));
+    HIP(hipDeviceSynchronize());
+    download();
+    for (const auto& a : h->q) {
+        CHECK(!a.link.state.fault && !a.link.statistics.nvme_submitted && !a.link.state.submit.count);
+        CHECK(!a.sqdb && !a.cqdb && !a.flush && a.results[a.count].code == IoCode::Success);
+        for (unsigned i = 0; i < a.count; ++i) {
+            CHECK(a.results[i].code == IoCode::NotCompleted);
+            for (auto byte : a.slots[i])
+                CHECK(byte == 0xa5);
+        }
+    }
+    std::puts("PASS grouped writes reject invalid tail and RoCE without staging or submission");
+
     auto window = [&](unsigned width, unsigned n = 2) {
         upload();
         CHECK(!io::read_windowed_batches(d->batches, n, nullptr, width));
@@ -457,6 +535,7 @@ int main() {
     HIP(hipStreamDestroy(stream));
     HIP(hipFree(d));
     std::puts("PASS wave and window HIP Graph, two independent counts, zero requests and wraparound");
+    test_grouped_write();
     if constexpr (io::kQueueDepth >= 1024)
         test_full_window<1024>();
 }

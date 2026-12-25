@@ -109,12 +109,15 @@ void test_write_policies() {
     assert(peer->results[0].code == IoCode::Success && peer->link.statistics.nvme_submitted == 1);
 }
 
-void test_flush_wrap() {
+void test_flush_wrap(bool grouped) {
     // Two data waves, then one namespace Flush. The Flush reuses SQ and CQ position 0.
     auto q = std::make_unique<Queue>(3, false);
     auto* sq = q->storage.nvme_sq_staging;
     auto* cq = q->storage.nvme_cq_snapshot;
     q->count = depth;
+    q->pages[0][71] = 15;
+    q->pages[depth - 2][92] = 37;
+    q->pages[depth - 1][71] = 23;
     q->link.remote.nvme.nsid = 17;
     q->link.state.nvme.next_cid = 65536 - depth;
     for (unsigned i = 0; i < depth; ++i)
@@ -135,10 +138,16 @@ void test_flush_wrap() {
             cq[0] = {0, 0, 1, 3, 1, 0};
         }
     };
-    assert(io::submit_write_batches(&q->batch, 1, nullptr, WritePolicy::BatchFlush) == 0);
+    const auto submit = grouped ? io::submit_grouped_writes : io::submit_write_batches;
+    assert(submit(&q->batch, 1, nullptr, WritePolicy::BatchFlush) == 0);
+    assert(q->slots[0][71] == 15 && q->slots[depth - 2][92] == 37);
     assert(q->sqdb == depth - 1 && sqs == 1 && !cqs);
     assert(sq[0].opcode == nvme::kWrite && !sq[0].control);
-    assert(io::finish_batches(&q->batch, 1, nullptr, io::ReadPolicy::Pipelined) == 0);
+    if (grouped)
+        assert(io::finish_grouped_writes(&q->batch, 1, nullptr) == 0);
+    else
+        assert(io::finish_batches(&q->batch, 1, nullptr, io::ReadPolicy::Pipelined) == 0);
+    assert(q->slots[0][71] == 23);
     on_store = {};
     assert(sqs == 3 && cqs == 3 && hdp == 3);
     assert(sq[depth - 1].opcode == nvme::kWrite && !sq[depth - 1].cid && !sq[depth - 1].control);
@@ -158,15 +167,37 @@ void test_flush_wrap() {
     assert(q->pages[0][0] == 77 && s.data_reads == 1 && s.nvme_submitted == depth + 2);
 }
 
-void test_flush_errors() {
+void test_grouped_policies() {
+    for (auto policy : {WritePolicy::Normal, WritePolicy::Fua, WritePolicy::BatchFlush}) {
+        auto q = std::make_unique<Queue>(2, false);
+        auto peer = std::make_unique<Queue>(3, true);
+        IoBatch pair[]{q->batch, peer->batch};
+        q->pages[0][3] = 42;
+        peer->results[0].code = IoCode::Success;
+        assert(io::submit_grouped_writes(pair, 2, nullptr, policy) == 0);
+        assert(q->slots[0][3] == 42 && q->sqdb == 1);
+        assert(q->storage.nvme_sq_staging[0].control ==
+               (policy == WritePolicy::Fua ? nvme::kForceUnitAccess : 0));
+        assert(io::finish_grouped_writes(pair, 2, nullptr) == 0);
+        assert(q->results[0].code == IoCode::Success && q->cqdb == (policy == WritePolicy::BatchFlush ? 2u : 1u));
+        assert(!peer->uar && !peer->link.statistics.nvme_submitted && !peer->link.state.fault);
+        assert(peer->results[0].code == IoCode::NotCompleted);
+    }
+}
+
+void test_flush_errors(bool grouped) {
+    const auto submit = grouped ? io::submit_grouped_writes : io::submit_write_batches;
+    auto finish = [grouped](const IoBatch* b) {
+        return grouped ? io::finish_grouped_writes(b, 1, nullptr) : io::finish_batches(b, 1, nullptr);
+    };
     // A rejected or failed data wave must never be followed by a Flush.
     for (bool rejected : {false, true}) {
         auto q = std::make_unique<Queue>(2, false);
         q->count = depth;
         if (rejected) q->items[depth - 1].block_id = depth;
         else q->storage.nvme_cq_snapshot[1].status = 1 | (2 << 9) | (4 << 1);
-        assert(io::submit_write_batches(&q->batch, 1, nullptr, WritePolicy::BatchFlush) == 0);
-        assert(io::finish_batches(&q->batch, 1, nullptr) == 0);
+        assert(submit(&q->batch, 1, nullptr, WritePolicy::BatchFlush) == 0);
+        assert(finish(&q->batch) == 0);
         const auto& s = q->link.statistics;
         assert(s.nvme_submitted == depth - 1 && s.sq_doorbells == 1 && s.cq_doorbells == 1);
         assert(q->link.state.fault == !rejected && s.failures == !rejected);
@@ -190,9 +221,9 @@ void test_flush_errors() {
         if (fault == BadCid) cqe.cid = 2;
         if (fault == BadHead) cqe.sq_head = 3; // in range but predates the Flush
         if (fault == Timeout) cqe.status = 0;
-        assert(io::submit_write_batches(&q->batch, 1, nullptr, WritePolicy::BatchFlush) == 0);
+        assert(submit(&q->batch, 1, nullptr, WritePolicy::BatchFlush) == 0);
         if (fault == Timeout) tick_step = 1;
-        assert(io::finish_batches(&q->batch, 1, nullptr) == 0);
+        assert(finish(&q->batch) == 0);
         tick_step = 0;
         const auto& s = q->link.statistics;
         assert(q->link.state.fault && s.failures == 1 && !q->link.state.submit.count);
@@ -210,8 +241,17 @@ void test_flush_errors() {
 
 int main() {
     test_write_policies();
-    test_flush_wrap();
-    test_flush_errors();
+    assert(io::submit_grouped_writes(nullptr, 0, nullptr, WritePolicy::BatchFlush) == 0);
+    assert(io::submit_grouped_writes(nullptr, 1, nullptr, WritePolicy::Normal) == -EINVAL);
+    IoBatch invalid{};
+    assert(io::submit_grouped_writes(&invalid, 1, nullptr, WritePolicy(9)) == -EINVAL);
+    assert(io::finish_grouped_writes(nullptr, 0, nullptr) == 0);
+    assert(io::finish_grouped_writes(nullptr, 1, nullptr) == -EINVAL);
+    test_flush_wrap(false);
+    test_flush_wrap(true);
+    test_grouped_policies();
+    test_flush_errors(false);
+    test_flush_errors(true);
     std::puts("PASS write policies, BatchFlush order, wrap, rejection, errors and timeout");
     assert(io::submit_batches(nullptr, 0, nullptr, Operation::Read) == 0);
     assert(io::finish_batches(nullptr, 0, nullptr) == 0);

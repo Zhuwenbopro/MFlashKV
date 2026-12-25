@@ -90,6 +90,13 @@ inline constexpr int kProcessExitRequired = -EOWNERDEAD;
 [[nodiscard]] int finish_batches(const IoBatch* d_batches, uint32_t num_batches, hipStream_t stream,
                                  ReadPolicy policy = ReadPolicy::Fused);
 
+// Local writes only. Pair these two calls on the same stream or with an explicit
+// dependency. Both first submission and refills stage up to 16 pages in parallel.
+// Non-local descriptors are rejected without posting work, even with Fua.
+[[nodiscard]] int submit_grouped_writes(const IoBatch* d_batches, uint32_t num_batches, hipStream_t stream,
+                                        WritePolicy policy);
+[[nodiscard]] int finish_grouped_writes(const IoBatch* d_batches, uint32_t num_batches, hipStream_t stream);
+
 // Enqueue a complete read on local HBM links, one exclusive QID per batch.
 // Refill completed slots up to min(window, depth - 1). No finish_batches call.
 [[nodiscard]] int read_windowed_batches(const IoBatch* d_batches, uint32_t num_batches, hipStream_t stream,
