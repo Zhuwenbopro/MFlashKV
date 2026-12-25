@@ -1,6 +1,6 @@
 # IoLink 和 IoBatch
 
-公共头文件为 [mflashkv/hcu.hpp](include/mflashkv/hcu.hpp)。应用使用 `mflashkv::hcu`、`hipStream_t` 和 [共享描述符](include/mflashkv/batch.hpp)。下面的 11 个函数均由主机调用。前后端的名字和参数请以头文件为准。参考版本 [MiniMax dd5f953](https://github.com/MiniMax-AI/MFlashKV/blob/dd5f95365746e640d414a53e303b31dc27c28cdf/API_IOLINK.md) 的 [HIP 头文件](https://github.com/MiniMax-AI/MFlashKV/blob/dd5f95365746e640d414a53e303b31dc27c28cdf/include/mflashkv/hip.hpp) 提供远端接口。HCU 还提供上游 CUDA 的本地入口 `open_local_link`。
+公共头文件为 [mflashkv/hcu.hpp](include/mflashkv/hcu.hpp)。应用使用 `mflashkv::hcu`、`hipStream_t` 和 [共享描述符](include/mflashkv/batch.hpp)。以下函数均由主机调用。前后端的名字和参数请以头文件为准。参考版本 [MiniMax dd5f953](https://github.com/MiniMax-AI/MFlashKV/blob/dd5f95365746e640d414a53e303b31dc27c28cdf/API_IOLINK.md) 的 [HIP 头文件](https://github.com/MiniMax-AI/MFlashKV/blob/dd5f95365746e640d414a53e303b31dc27c28cdf/include/mflashkv/hip.hpp) 提供远端接口。HCU 还提供上游 CUDA 的本地入口 `open_local_link`。
 
 ## 接口速查
 
@@ -17,6 +17,7 @@
 | `query_link_state(&link, &state)` | 两者 | 读取主机生命周期 Empty、Prepared、Ready、Closing 或 RecoveryRequired | 不等待 I/O。同步后另查设备上的 `state.fault` |
 | `submit_batches(d_batches, n, stream, op)` | 两者 | 向流提交内核，每条 Link 首次最多发出 `depth - 1` 个 4 KiB 请求 | `op` 为 Read 或 Write。每条 Link 从提交到完成由调用方独占 |
 | `finish_batches(d_batches, n, stream, policy)` | 两者 | 在流中处理完成队列、回填结果并继续剩余请求。读策略默认 Fused | 与提交使用同一组描述符和顺序依赖。返回 0 仅表示入流成功 |
+| `read_windowed_batches(d_batches, n, stream, window)` | 本地 HBM | 一个内核完成首次提交、回收、补发和排空 | 每条 Link 独占一个 QID，读完后直接检查结果，无须调用 `finish_batches` |
 | `close_link(&link)` | 两者 | 停止使用后释放单条链路资源 | 独占模式下已认领的 QID 不能直接重开。归还 Linux 驱动需要单独停止并卸载 Target |
 | `close_context(&ctx)` | RoCE | 隔离网卡 QP，清理该上下文的 Link 和注册，成功后将指针置空 | 应用保留载荷内存所有权。清理未成功时保留资源，`-EOWNERDEAD` 要求进程退出 |
 
@@ -61,6 +62,30 @@ int enqueue_read(const mflashkv::IoBatch* batches, uint32_t n, hipStream_t strea
 ```
 
 将操作改成 `Operation::Write` 即可提交写请求。普通写使用 FUA。完成函数的可选读策略默认为 Fused。本地两种策略均按成功 CQE 搬运，RoCE 分别走合并读取和先取 CQ 的路径。完整示例见 [common.hpp](examples/hcu/common.hpp)、[read.cc](examples/hcu/read.cc) 和 [write.cc](examples/hcu/write.cc)。
+
+## 本地 HBM 滑窗读
+
+> **已知限制**：在 HCU 上并发执行四盘滑窗读和双流主机到设备（H2D）拷贝时，曾出现请求返回 `IoCode::Success` 但读出页与参考内容不一致的情况。原因尚未查明。请避免让这两类操作重叠执行。
+
+每盘可以独立入流。例中每盘有两条不同的 Link，各用一个 QID。每条 Link 的设备计数可大于窗口，目标页之间不得重叠。调用方在初始化时建立四条非阻塞 HIP 流，准备好每盘两个连续的设备描述符。
+
+```cpp
+// d_batches[d] 指向该盘的两个 IoBatch。所有相关资源保持有效直到各流完成。
+int read_four(const mflashkv::IoBatch* const d_batches[4], const hipStream_t streams[4]) {
+    int rc = 0;
+    for (unsigned d = 0; d < 4 && !rc; ++d)
+        rc = mflashkv::hcu::read_windowed_batches(d_batches[d], 2, streams[d], 512);
+    for (unsigned d = 0; d < 4; ++d)
+        if (hipStreamSynchronize(streams[d]) != hipSuccess && !rc)
+            rc = -EIO;
+    return rc; // 调用方另查逐请求状态和 Link 故障。
+}
+```
+
+- 非空批次的 `window` 范围为 1 到 `kMaxWaveRequests`。每条队列实际在途上限取窗口与运行时深度减一的较小值。设备侧计数为零时跳过该 Link。该入口可作为单个节点捕获进 HIP Graph。
+- 同一 Link 在流依赖完成之前只能有一个使用者。禁止并发调用、重复描述符及与未完成的普通批次混用。一次滑窗调用结束后，正常 Link 可以接着用原有接口。流之间有数据依赖时由调用者建立事件依赖。
+- 提交前检查请求范围和目标地址。非本地 HBM 或无效批次在容量内返回 `NotCompleted`。NVMe 单条出错时该页保留错误状态，其他读继续。传输异常或超过 `timeout_ns` 无进展时，已完成请求保留结果，其余请求返回 `TransportError`，故障 Link 不得继续使用。
+- 完成端按 CID 和槽位代次校验已发布的连续前缀。每组成功页拷贝完成后才复用对应槽位，更新 SQ 并执行 HDP 刷新。代次会循环，不能识别跨整周期的任意陈旧完成。
 
 ## HIP Graph 和动态请求数
 

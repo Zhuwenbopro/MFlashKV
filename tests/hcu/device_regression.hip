@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <utility>
 
@@ -12,14 +13,15 @@ using namespace mflashkv;
 namespace {
 constexpr unsigned D = 256;
 static_assert(io::kQueueDepth >= D);
-struct Ring {
+template <unsigned Depth> struct TestRing {
     io::DeviceLink link;
     io::LocalStorage storage;
     uint32_t sqdb, cqdb, flush, count;
-    IoRequest requests[D];
-    IoStatus results[D + 1]; // Last entry is a guard for the capacity test.
-    alignas(4096) uint8_t pages[D][kBlockBytes], slots[D][kBlockBytes];
+    IoRequest requests[Depth];
+    IoStatus results[Depth + 1]; // Last entry is a guard for the capacity test.
+    alignas(4096) uint8_t pages[Depth][kBlockBytes], slots[Depth][kBlockBytes];
 };
+using Ring = TestRing<D>;
 struct Fixture {
     Ring q[2];
     IoBatch batches[2];
@@ -32,14 +34,15 @@ const char* test = "launch";
 } } while (0)
 #define HIP(e) CHECK((e) == hipSuccess)
 
-void init_ring(Ring& a, Ring* p, unsigned j) {
+template <unsigned Depth> void init_ring(TestRing<Depth>& a, TestRing<Depth>* p, unsigned j) {
+    static_assert(Depth <= io::kQueueDepth);
     auto& link = a.link;
     auto& m = link.remote.memory;
     link.transport = io::LinkTransport::Local;
     link.hdp = &p->flush;
     link.local.storage = &p->storage;
     link.timeout_ticks = 25000000;
-    link.remote.nvme = {0, 1, j + 1, 512, D * 8, D, D, 0, D};
+    link.remote.nvme = {0, 1, j + 1, 512, Depth * 8, Depth, Depth, 0, Depth};
     m.buffer_kind = MFLASHKV_BUFFER_HBM;
     m.sq.addr = uintptr_t(p->storage.nvme_sq_staging);
     m.cq.addr = uintptr_t(p->storage.nvme_cq_snapshot);
@@ -48,13 +51,68 @@ void init_ring(Ring& a, Ring* p, unsigned j) {
     m.data.addr = uintptr_t(p->slots);
     a.count = 2;
     // Pre-populate the CQ as if an SSD had already completed these commands.
-    for (unsigned i = 0; i < D; ++i) {
+    for (unsigned i = 0; i < Depth; ++i) {
         m.data_dma[i] = uintptr_t(p->slots[i]);
         a.requests[i] = {i, p->pages[i], 0};
         a.slots[i][0] = uint8_t(10 + i + 41 * j);
-        a.storage.nvme_cq_snapshot[i] = {0, 0, uint16_t((i + 1) % D), uint16_t(j + 1), uint16_t(i), 1};
+        a.storage.nvme_cq_snapshot[i] = {0, 0, uint16_t((i + 1) % Depth), uint16_t(j + 1), uint16_t(i), 1};
     }
     return;
+}
+
+// With 512 lanes, a full 1023-entry prefix takes two passes over the CQ.
+// The seen bitmap must span both passes, including positions 0 and 512.
+template <unsigned Depth> void test_full_window() {
+    constexpr unsigned n = Depth - 1;
+    struct LargeFixture {
+        TestRing<Depth> ring;
+        IoBatch batch;
+    };
+    LargeFixture* d = nullptr;
+    test = "window 1023";
+    HIP(hipMalloc(reinterpret_cast<void**>(&d), sizeof(*d)));
+    for (bool duplicate : {false, true}) {
+        test = duplicate ? "window duplicate CID across passes" : "window 1023 full copy";
+        auto h = std::make_unique<LargeFixture>();
+        auto& a = h->ring;
+        auto* p = &d->ring;
+        init_ring(a, p, 0);
+        h->batch = {&p->link, {p->requests, &p->count, Depth}, p->results};
+        a.count = n;
+        a.storage.nvme_cq_snapshot[n].status = 0;
+        for (unsigned s = 0; s < n; ++s)
+            for (unsigned i = 0; i < kBlockBytes; ++i)
+                a.slots[s][i] = uint8_t(((i & 1) ? s >> 8 : s) ^ (17 * i));
+        if (duplicate)
+            a.storage.nvme_cq_snapshot[512].cid = 0;
+        auto run = [&] {
+            HIP(hipMemcpy(d, h.get(), sizeof(*d), hipMemcpyHostToDevice));
+            CHECK(!io::read_windowed_batches(&d->batch, 1, nullptr, n));
+            HIP(hipDeviceSynchronize());
+            HIP(hipMemcpy(h.get(), d, sizeof(*d), hipMemcpyDeviceToHost));
+        };
+        run();
+        const auto& stats = a.link.statistics;
+        CHECK(stats.nvme_submitted == n && stats.sq_doorbells == 1 && a.sqdb == n);
+        CHECK(!a.link.state.submit.count && a.results[n].code == IoCode::NotCompleted);
+        if (duplicate) {
+            CHECK(a.link.state.fault && stats.failures == 1 && !stats.data_reads && !stats.cq_doorbells);
+            for (unsigned i = 0; i < n; ++i)
+                CHECK(a.results[i].code == IoCode::TransportError);
+            a.storage.nvme_cq_snapshot[512].cid = 512;
+            run();
+            CHECK(a.link.state.fault && stats.nvme_submitted == n && stats.sq_doorbells == 1);
+        } else {
+            CHECK(!a.link.state.fault && !stats.failures && stats.data_reads == n);
+            CHECK(stats.cq_doorbells == 1 && a.cqdb == n && a.link.state.nvme.next_cid == n);
+            for (unsigned i = 0; i < n; ++i) {
+                CHECK(a.results[i].code == IoCode::Success);
+                CHECK(!std::memcmp(a.pages[i], a.slots[i], kBlockBytes));
+            }
+        }
+    }
+    HIP(hipFree(d));
+    std::puts("PASS window 1023-page copy and duplicate CID across passes");
 }
 } // namespace
 
@@ -104,6 +162,10 @@ int main() {
     CHECK(!io::finish_batches(nullptr, 0, nullptr));
     CHECK(io::submit_batches(d->batches, 1, nullptr, Operation(255)) == -EINVAL);
     CHECK(io::finish_batches(d->batches, 1, nullptr, io::ReadPolicy(255)) == -EINVAL);
+    CHECK(!io::read_windowed_batches(nullptr, 0, nullptr, 1));
+    CHECK(io::read_windowed_batches(nullptr, 1, nullptr, 1) == -EINVAL);
+    CHECK(io::read_windowed_batches(d->batches, 1, nullptr, 0) == -EINVAL);
+    CHECK(io::read_windowed_batches(d->batches, 1, nullptr, io::kMaxWaveRequests + 1) == -EINVAL);
 
     auto fault = [&](const char* name, auto inject, bool partial = false) {
         reset(name);
@@ -176,6 +238,142 @@ int main() {
           h->q[0].results[D - 1].code == IoCode::NotCompleted && !h->q[0].link.state.fault);
     std::puts("PASS invalid inputs, capacity guard, reordered completions, SC/SCT, skipped waves and reuse");
 
+    auto window = [&](unsigned width, unsigned n = 2) {
+        upload();
+        CHECK(!io::read_windowed_batches(d->batches, n, nullptr, width));
+        HIP(hipDeviceSynchronize());
+        download();
+        if (n == 2) {
+            const auto& peer = h->q[1];
+            CHECK(!peer.link.state.fault && !peer.link.state.submit.count);
+            CHECK(peer.sqdb == 2 && peer.cqdb == 2 && peer.link.statistics.nvme_submitted == 2);
+            CHECK(peer.results[0].code == IoCode::Success && peer.results[1].code == IoCode::Success);
+            CHECK(peer.pages[0][0] == 51 && peer.pages[1][0] == 52);
+        }
+    };
+    // Initial slots 0,1,2. CQ order 2,0,1 then 5,3,4 then 7,6 (request IDs).
+    // Each refill borrows slots in completion order, including a failed read's slot.
+    for (bool inject_error : {false, true}) {
+        reset(inject_error ? "window NVMe error" : "window reordered refills");
+        auto& a = h->q[0];
+        constexpr unsigned head = D - 2, base = 65534, start = 37;
+        constexpr unsigned slot[] = {0, 1, 2, 2, 0, 1, 1, 2};
+        constexpr unsigned order[] = {2, 0, 1, 5, 3, 4, 7, 6};
+        a.count = 8;
+        a.link.state.nvme = {head, head, 1, base};
+        a.link.remote.nvme.first_block = start;
+        a.link.remote.nvme.ns_lbas = (start + D) * 8;
+        for (unsigned s = 0; s < 3; ++s)
+            for (unsigned i = 0; i < kBlockBytes; ++i)
+                a.slots[s][i] = uint8_t(1 + 37 * s + i);
+        auto cid = [&](unsigned id) { return uint16_t((base + slot[id] + (id / 3) * D) % 65535u); };
+        for (unsigned i = 0; i < a.count; ++i) {
+            a.requests[i].block_id = D - 1 - i;
+            const unsigned pos = (head + i) % D;
+            const unsigned sc = inject_error && !i ? (2u << 9) | (4u << 1) : 0;
+            a.storage.nvme_cq_snapshot[pos] = {0, 0, uint16_t((pos + 1) % D), 1, cid(order[i]),
+                                               uint16_t(sc | (head + i < D))};
+        }
+        window(3);
+        const auto& state = a.link.state;
+        CHECK(!state.fault && !state.submit.count && state.nvme.next_cid == 7);
+        CHECK(state.nvme.sq_tail == 6 && state.nvme.cq_head == 6 && !state.nvme.cq_phase);
+        CHECK(a.flush == 1 && a.sqdb == 6 && a.cqdb == 6 && a.link.statistics.nvme_submitted == 8);
+        CHECK(a.link.statistics.sq_doorbells == 3 && a.link.statistics.cq_doorbells == 3);
+        CHECK(a.link.statistics.batches == 1 && a.link.statistics.data_reads == 8u - inject_error);
+        for (unsigned i = 0; i < a.count; ++i) {
+            const auto& cmd = a.storage.nvme_sq_staging[(head + i) % D];
+            CHECK(cmd.opcode == nvme::kRead && cmd.cid == cid(i) && cmd.nsid == 1);
+            CHECK(cmd.slba == (start + a.requests[i].block_id) * 8 && cmd.nlb == 7);
+            CHECK(cmd.prp1 == a.link.remote.memory.data_dma[slot[i]]);
+            const auto& result = a.results[i];
+            if (inject_error && i == 2) {
+                CHECK(result.code == IoCode::NvmeError && result.nvme_sct == 2 && result.nvme_sc == 4);
+                for (auto byte : a.pages[i])
+                    CHECK(!byte);
+            } else {
+                CHECK(result.code == IoCode::Success && !result.nvme_sct && !result.nvme_sc);
+                CHECK(!std::memcmp(a.pages[i], a.slots[slot[i]], kBlockBytes));
+            }
+        }
+    }
+    reset("window single slot tag rollover");
+    {
+        auto& a = h->q[0];
+        a.count = D;
+        // 255 generations of a single slot consume every valid tag for depth 256.
+        for (unsigned i = 0; i < D; ++i)
+            a.storage.nvme_cq_snapshot[i].cid = uint16_t(i == 255 ? 0 : i * D);
+        window(1, 1);
+        CHECK(!a.link.state.fault && !a.link.state.submit.count && !a.link.state.nvme.cq_phase);
+        CHECK(!a.sqdb && !a.cqdb && a.link.state.nvme.next_cid == D);
+        CHECK(a.link.statistics.sq_doorbells == D && a.link.statistics.cq_doorbells == D);
+        CHECK(a.link.statistics.batches == 1 && a.link.statistics.data_reads == D);
+        for (unsigned i = 0; i < D; ++i) {
+            CHECK(a.results[i].code == IoCode::Success && a.pages[i][0] == 10);
+            CHECK(a.storage.nvme_sq_staging[i].cid == a.storage.nvme_cq_snapshot[i].cid);
+        }
+    }
+    std::puts("PASS window reordered refills, NVMe error, CID, tag and phase rollover");
+
+    auto reject_window = [&](const char* name, auto inject) {
+        reset(name);
+        auto& a = h->q[0];
+        a.count = 4;
+        inject(a);
+        for (auto& status : a.results)
+            status.code = IoCode::Success;
+        window(2);
+        CHECK(!a.link.state.fault && !a.link.state.submit.count && !a.link.statistics.nvme_submitted);
+        CHECK(!a.link.statistics.batches && !a.link.statistics.data_reads);
+        CHECK(!a.sqdb && !a.cqdb && !a.flush);
+        for (unsigned i = 0; i < a.count && i < D; ++i)
+            CHECK(a.results[i].code == IoCode::NotCompleted);
+        CHECK(a.results[D].code == IoCode::Success);
+    };
+    reject_window("window bad future request", [](Ring& a) { a.requests[3].block_id = D; });
+    reject_window("window null page", [](Ring& a) { a.requests[1].address = nullptr; });
+    reject_window("window unexpected lkey", [](Ring& a) { a.requests[1].lkey = 1; });
+    reject_window("window capacity", [](Ring& a) { a.count = D + 1; });
+    reject_window("window RoCE", [](Ring& a) { a.link.transport = io::LinkTransport::RoCE; });
+    reject_window("window DRAM", [](Ring& a) { a.link.remote.memory.buffer_kind = MFLASHKV_BUFFER_DRAM; });
+
+    auto window_fault = [&](const char* name, auto inject, unsigned completed = 0) {
+        reset(name);
+        auto& a = h->q[0];
+        a.count = 5;
+        auto* cq = a.storage.nvme_cq_snapshot;
+        for (unsigned i = 0; i < a.count; ++i)
+            cq[i].cid = uint16_t((i / 2) * D + i % 2);
+        inject(a, cq);
+        window(2);
+        CHECK(a.link.state.fault && !a.link.state.submit.count && a.link.statistics.failures == 1);
+        CHECK(a.link.statistics.data_reads == completed);
+        for (unsigned i = 0; i < a.count; ++i) {
+            CHECK(a.results[i].code == (i < completed ? IoCode::Success : IoCode::TransportError));
+            CHECK(a.pages[i][0] == (i < completed ? 10 + i % 2 : 0));
+        }
+        const auto submitted = a.link.statistics.nvme_submitted;
+        // A stale second CQE must not prevent the first retired slot from
+        // being refilled. The batch has only five requests in total.
+        CHECK(submitted == (completed < 4 ? completed + 2 : a.count));
+        window(2, 1);
+        CHECK(a.link.state.fault && a.link.statistics.nvme_submitted == submitted);
+        for (unsigned i = 0; i < a.count; ++i)
+            CHECK(a.results[i].code == IoCode::TransportError);
+    };
+    window_fault("window wrong QID", [](Ring&, auto* cq) { cq[1].sq_id = 2; });
+    window_fault("window bad SQ head", [](Ring&, auto* cq) { cq[1].sq_head = D; });
+    window_fault("window duplicate CID", [](Ring&, auto* cq) { cq[1].cid = 0; });
+    window_fault("window reserved CID", [](Ring&, auto* cq) { cq[1].cid = 65535; });
+    window_fault("window stale generation", [](Ring&, auto* cq) { cq[2].cid = 0; }, 2);
+    window_fault("window inactive slot", [](Ring&, auto* cq) { cq[4].cid = D + 1; }, 4);
+    window_fault("window timeout", [](Ring& a, auto* cq) {
+        cq[1].status = 0;
+        a.link.timeout_ticks = 125000;
+    }, 1);
+    std::puts("PASS window invalid inputs, fault isolation, latch, stale generation and partial timeout");
+
     // Capture once. The device addresses and grid stay fixed, only counts and
     // ring contents change. D requests require a second wave with one slot.
     test = "dynamic graph";
@@ -183,31 +381,51 @@ int main() {
     hipGraph_t graph{};
     hipGraphExec_t exec{};
     HIP(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-    HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
-    CHECK(!io::submit_batches(d->batches, 2, stream, Operation::Read));
-    CHECK(!io::finish_batches(d->batches, 2, stream));
-    HIP(hipStreamEndCapture(stream, &graph));
-    HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-    for (unsigned count : {0u, 1u, 67u, D - 1, D, 0u}) {
-        reset("dynamic graph");
-        h->q[0].count = count;
-        h->q[1].count = D - count;
-        upload();
-        HIP(hipGraphLaunch(exec, stream));
-        HIP(hipStreamSynchronize(stream));
-        download();
-        for (const auto& a : h->q) {
-            CHECK(!a.link.state.fault && a.link.statistics.nvme_submitted == a.count);
-            CHECK(a.sqdb == a.count % D && a.cqdb == a.sqdb && !a.link.state.submit.count);
-            for (unsigned i = 0; i < a.count; ++i) {
-                CHECK(a.results[i].code == IoCode::Success);
-                CHECK(a.pages[i][0] == a.slots[i % (D - 1)][0]);
+    for (bool windowed : {false, true}) {
+        test = windowed ? "window dynamic graph" : "dynamic graph";
+        HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+        if (windowed) {
+            CHECK(!io::read_windowed_batches(d->batches, 2, stream, io::kMaxWaveRequests));
+        } else {
+            CHECK(!io::submit_batches(d->batches, 2, stream, Operation::Read));
+            CHECK(!io::finish_batches(d->batches, 2, stream));
+        }
+        HIP(hipStreamEndCapture(stream, &graph));
+        HIP(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        for (unsigned count : {0u, 1u, 67u, D - 1, D, 0u}) {
+            reset(test);
+            h->q[0].count = count;
+            h->q[1].count = D - count;
+            // The runtime depth caps the window at D-1. Slot zero is reused
+            // with tag D, while the non-windowed path uses sequential CIDs.
+            if (windowed)
+                for (auto& a : h->q)
+                    a.storage.nvme_cq_snapshot[D - 1].cid = D;
+            upload();
+            HIP(hipGraphLaunch(exec, stream));
+            HIP(hipStreamSynchronize(stream));
+            download();
+            for (const auto& a : h->q) {
+                CHECK(!a.link.state.fault && a.link.statistics.nvme_submitted == a.count);
+                CHECK(a.sqdb == a.count % D && a.cqdb == a.sqdb && !a.link.state.submit.count);
+                if (windowed) {
+                    CHECK(a.link.statistics.batches == unsigned(a.count != 0));
+                    CHECK(a.link.statistics.data_reads == a.count);
+                    CHECK(a.link.state.nvme.next_cid == a.count);
+                    CHECK(a.link.state.nvme.cq_phase == unsigned(a.count < D));
+                }
+                for (unsigned i = 0; i < a.count; ++i) {
+                    CHECK(a.results[i].code == IoCode::Success);
+                    CHECK(a.pages[i][0] == a.slots[i % (D - 1)][0]);
+                }
             }
         }
+        HIP(hipGraphExecDestroy(exec));
+        HIP(hipGraphDestroy(graph));
     }
-    HIP(hipGraphExecDestroy(exec));
-    HIP(hipGraphDestroy(graph));
     HIP(hipStreamDestroy(stream));
     HIP(hipFree(d));
-    std::puts("PASS HIP Graph, two independent counts, zero requests and wraparound");
+    std::puts("PASS wave and window HIP Graph, two independent counts, zero requests and wraparound");
+    if constexpr (io::kQueueDepth >= 1024)
+        test_full_window<1024>();
 }

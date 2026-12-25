@@ -23,6 +23,7 @@ static_assert(std::is_same_v<decltype(io::close_link), int(Link*)>);
 static_assert(std::is_same_v<decltype(io::close_context), int(Context**)>);
 static_assert(std::is_same_v<decltype(io::submit_batches), int(const IoBatch*, uint32_t, Stream, Operation)>);
 static_assert(std::is_same_v<decltype(io::finish_batches), int(const IoBatch*, uint32_t, Stream, io::ReadPolicy)>);
+static_assert(std::is_same_v<decltype(io::read_windowed_batches), int(const IoBatch*, uint32_t, Stream, uint32_t)>);
 static_assert(io::ContextOptions{}.nic_queue_depth == 256 && io::LocalLinkOptions{}.qid == 1);
 
 struct Queue {
@@ -71,6 +72,28 @@ int main() {
     assert(io::finish_batches(&empty, 1, nullptr, io::ReadPolicy(9)) == -EINVAL);
     static_assert(io::valid_queue_depth(256));
     static_assert(!io::valid_queue_depth(128));
+    {
+        // Slots 1 and 0 retire out of order. Each is immediately refilled
+        // with a new generation. Rejoin the ordinary API at the next CID.
+        auto w = std::make_unique<Queue>(2, false);
+        w->link.remote.memory.buffer_kind = MFLASHKV_BUFFER_HBM;
+        auto* cq = w->storage.nvme_cq_snapshot;
+        w->count = 4;
+        cq[0].cid = 1;
+        cq[1].cid = 0;
+        cq[2].cid = depth;
+        cq[3].cid = depth + 1;
+        w->slots[0][1] = 42;
+        w->slots[1][1] = 77;
+        assert(io::read_windowed_batches(&w->batch, 1, nullptr, 2) == 0);
+        assert(w->link.statistics.data_reads == 4 && w->link.statistics.sq_doorbells == 2);
+        assert(w->pages[2][1] == 77 && w->pages[3][1] == 42 && !w->link.state.fault);
+        w->count = 1;
+        assert(io::submit_batches(&w->batch, 1, nullptr, Operation::Read) == 0);
+        assert(io::finish_batches(&w->batch, 1, nullptr) == 0);
+        assert(w->link.state.nvme.cq_head == 5 && w->link.state.nvme.next_cid == 5);
+        assert(w->results[0].code == IoCode::Success && !w->link.state.fault);
+    }
     {
         auto left = std::make_unique<Queue>(1, false);
         auto right = std::make_unique<Queue>(2, false);

@@ -83,4 +83,9 @@ inline constexpr int kProcessExitRequired = -EOWNERDEAD;
                                  Operation op);
 [[nodiscard]] int finish_batches(const IoBatch* d_batches, uint32_t num_batches, hipStream_t stream,
                                  ReadPolicy policy = ReadPolicy::Fused);
+
+// Enqueue a complete read on local HBM links, one exclusive QID per batch.
+// Refill completed slots up to min(window, depth - 1). No finish_batches call.
+[[nodiscard]] int read_windowed_batches(const IoBatch* d_batches, uint32_t num_batches, hipStream_t stream,
+                                        uint32_t window);
 } // namespace mflashkv::hcu

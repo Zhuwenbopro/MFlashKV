@@ -7,6 +7,7 @@
 #endif
 #include "local.hpp"
 #include "dispatch.hpp"
+#include "window.hpp"
 #include <cstdio>
 
 namespace mflashkv::hcu {
@@ -64,6 +65,14 @@ template <bool Pipelined> __global__ void finish(const IoBatch* batches) {
         q->state.submit.count = 0;
 }
 
+#if defined(__HIP__)
+__launch_bounds__(512)
+#endif
+__global__ void windowed_read(const IoBatch* batches, uint32_t window) {
+    __shared__ detail::local::WindowScratch scratch;
+    detail::local::read_window(batches[blockIdx.x], window, scratch);
+}
+
 int launch_status(hipError_t e) {
     if (e == hipSuccess)
         return 0;
@@ -89,6 +98,15 @@ int clock_ticks_per_ns(int gpu, double* ticks_per_ns) {
     return 0;
 }
 } // namespace detail
+
+int read_windowed_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, uint32_t window) {
+    if (!n)
+        return 0;
+    if (!batches || !window || window > kMaxWaveRequests)
+        return -EINVAL;
+    hipLaunchKernelGGL(windowed_read, dim3(n), dim3(detail::local::kWindowThreads), 0, stream, batches, window);
+    return launch_status(hipGetLastError());
+}
 
 int submit_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, Operation op) {
     if (!n)
