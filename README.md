@@ -24,6 +24,8 @@ HCU 后端以 4 KiB 为单位读写 NVMe SSD。每个 IoLink 对应一对独立�
 - [API 和使用约定](API_IOLINK.md) · [数据通路](DESIGN.md) · [Target 配置](target/README.md)
 - [公开头文件](include/mflashkv/hcu.hpp) · [实现](src/hcu/) · [读示例](examples/hcu/read.cc) · [写示例](examples/hcu/write.cc)
 
+本地写入可用 [`submit_write_batches`](API_IOLINK.md#本地写入策略) 选择 Normal、Fua 或 BatchFlush。原有 `submit_batches(..., Operation::Write)` 继续为每条写命令设置 FUA。所有写入都要调用 `finish_batches`，在流完成后检查逐页结果。
+
 ## SSD access while the target module is active
 
 Target 独占控制器。仅在可独占的离线实验盘上使用，确认该控制器所有 namespace 的挂载、swap 和其他 I/O 已停止。写示例直接覆盖指定块，可能破坏文件系统。新接口不会继承旧实验驱动的 1 GiB 窗口和命令预算。构建命令不会接管 SSD。

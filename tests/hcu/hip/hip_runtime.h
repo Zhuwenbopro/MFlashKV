@@ -4,6 +4,7 @@
 #include <atomic>
 #include <barrier>
 #include <cstdint>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -14,7 +15,12 @@
 #define __shared__ static
 #define __HIP_MEMORY_SCOPE_SYSTEM 0
 #define __hip_atomic_load(ptr, order, scope) __atomic_load_n(ptr, order)
-#define __hip_atomic_store(ptr, val, order, scope) __atomic_store_n(ptr, val, order)
+// Let a RAM controller observe MMIO stores and post a new CQE after ring wrap.
+std::function<void(uint32_t*, uint32_t)> on_store;
+void __hip_atomic_store(uint32_t* ptr, uint32_t val, int order, int) {
+    __atomic_store_n(ptr, val, order);
+    if (on_store) on_store(ptr, val);
+}
 #define __builtin_amdgcn_s_memrealtime wall_clock64
 #define __ffsll __builtin_ffsll
 #define __popcll __builtin_popcountll
@@ -25,8 +31,9 @@ struct Index { uint32_t x; };
 thread_local Index threadIdx{};
 Index blockIdx{}, blockDim{64};
 std::barrier barrier(64);
-uint64_t ticks = 1;
-uint64_t wall_clock64() { return ticks; }
+std::atomic<uint64_t> ticks{1};
+uint64_t tick_step = 0; // Enable only when waiting for a deliberately missing CQE.
+uint64_t wall_clock64() { return ticks.fetch_add(tick_step, std::memory_order_relaxed); }
 void __syncthreads() { barrier.arrive_and_wait(); }
 void __syncwarp() { __syncthreads(); }
 uint32_t __lane_id() { return threadIdx.x; }

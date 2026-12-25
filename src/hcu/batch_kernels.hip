@@ -12,17 +12,20 @@
 
 namespace mflashkv::hcu {
 namespace {
-__global__ void issue(const IoBatch* batches, Operation op) {
+__global__ void issue(const IoBatch* batches, Operation op, WritePolicy policy) {
     const auto b = batches[blockIdx.x];
     const auto lanes = detail::group();
     auto* q = static_cast<DeviceLink*>(b.link);
     const uint32_t count = *b.requests.count;
     const uint32_t wave = nvme::wave_size(count, q->remote.nvme.depth);
-    if (!lanes.rank)
+    if (!lanes.rank) {
         q->state.submit.count = 0;
+        q->state.write_policy = policy;
+    }
     __syncthreads();
     uint32_t issued = 0;
     if (wave && count <= b.requests.capacity &&
+        (policy == WritePolicy::Fua || q->transport == LinkTransport::Local) &&
         detail::post_link(q, lanes, op, b.requests.items, wave, b.results))
         issued = wave;
     const auto code = q->state.fault ? IoCode::TransportError : IoCode::NotCompleted;
@@ -39,16 +42,13 @@ template <bool Pipelined> __global__ void finish(const IoBatch* batches) {
     if (!wave.count)
         return;
     const uint32_t total = *b.requests.count;
+    const bool batch_flush = wave.op == Operation::Write && q->state.write_policy == WritePolicy::BatchFlush;
     uint32_t first = 0;
+    detail::WaveResult status;
     for (;;) {
         auto* results = b.results + first;
-        const auto status =
-            detail::complete_link<Pipelined>(q, lanes, wave, b.requests.items + first, results, seen);
+        status = detail::complete_link<Pipelined>(q, lanes, wave, b.requests.items + first, results, seen);
         if (status == detail::WaveResult::TransportError) {
-            if (!lanes.rank) {
-                q->state.fault = 1;
-                ++q->statistics.failures;
-            }
             for (uint32_t i = lanes.rank; i < wave.count; i += lanes.size)
                 if (results[i].code == IoCode::Pending)
                     results[i] = {IoCode::TransportError, 0, 0, 0};
@@ -61,8 +61,30 @@ template <bool Pipelined> __global__ void finish(const IoBatch* batches) {
             break;
         wave = q->state.submit;
     }
-    if (!lanes.rank)
+    if (batch_flush) {
+        const bool drained = first == total && status == detail::WaveResult::Success;
+        if (drained)
+            status = detail::local::flush_local(q, b.results, seen);
+        if (!drained || status != detail::WaveResult::Success) {
+            // Never report durability for an unflushed wave. Preserve data
+            // errors and unissued requests, including a rejected later wave.
+            __syncthreads();
+            const IoStatus error = drained && status == detail::WaveResult::NvmeError
+                                       ? b.results[0]
+                                       : IoStatus{IoCode::TransportError, 0, 0, 0};
+            for (uint64_t i = lanes.rank; i < first; i += lanes.size)
+                if (b.results[i].code == IoCode::Success)
+                    b.results[i] = error;
+        }
+    }
+    if (!lanes.rank) {
+        if (status == detail::WaveResult::TransportError ||
+            (batch_flush && status == detail::WaveResult::NvmeError)) {
+            q->state.fault = 1;
+            ++q->statistics.failures;
+        }
         q->state.submit.count = 0;
+    }
 }
 
 #if defined(__HIP__)
@@ -113,7 +135,16 @@ int submit_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, Opera
         return 0;
     if (!batches || (op != Operation::Read && op != Operation::Write))
         return -EINVAL;
-    hipLaunchKernelGGL(issue, dim3(n), dim3(64), 0, stream, batches, op);
+    hipLaunchKernelGGL(issue, dim3(n), dim3(64), 0, stream, batches, op, WritePolicy::Fua);
+    return launch_status(hipGetLastError());
+}
+
+int submit_write_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, WritePolicy policy) {
+    if (!n)
+        return 0;
+    if (!batches || (policy != WritePolicy::Normal && policy != WritePolicy::Fua && policy != WritePolicy::BatchFlush))
+        return -EINVAL;
+    hipLaunchKernelGGL(issue, dim3(n), dim3(64), 0, stream, batches, Operation::Write, policy);
     return launch_status(hipGetLastError());
 }
 

@@ -238,6 +238,37 @@ int main() {
           h->q[0].results[D - 1].code == IoCode::NotCompleted && !h->q[0].link.state.fault);
     std::puts("PASS invalid inputs, capacity guard, reordered completions, SC/SCT, skipped waves and reuse");
 
+    for (auto policy : {io::WritePolicy::Normal, io::WritePolicy::Fua, io::WritePolicy::BatchFlush}) {
+        reset("explicit write policy");
+        auto& a = h->q[0];
+        const bool flush = policy == io::WritePolicy::BatchFlush;
+        const unsigned count = flush ? 3 : 2;
+        // An error on QID 2's Flush must not affect QID 1.
+        h->q[1].storage.nvme_cq_snapshot[2].status = 1 | (2 << 9) | (4 << 1);
+        upload();
+        CHECK(!io::submit_write_batches(d->batches, 2, nullptr, policy));
+        CHECK(!io::finish_batches(d->batches, 2, nullptr));
+        HIP(hipDeviceSynchronize());
+        download();
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& cmd = a.storage.nvme_sq_staging[i];
+            CHECK(cmd.opcode == nvme::kWrite && cmd.control == (policy == io::WritePolicy::Fua ? nvme::kForceUnitAccess : 0));
+            CHECK(a.results[i].code == IoCode::Success);
+            const auto& peer = h->q[1].results[i];
+            CHECK(peer.code == (flush ? IoCode::NvmeError : IoCode::Success));
+            if (flush)
+                CHECK(peer.nvme_sct == 2 && peer.nvme_sc == 4);
+        }
+        CHECK(a.sqdb == count && a.cqdb == count && a.link.statistics.nvme_submitted == count);
+        CHECK(!a.link.state.fault && !a.link.state.submit.count);
+        CHECK(h->q[1].link.state.fault == unsigned(flush) && h->q[1].link.statistics.failures == unsigned(flush));
+        if (flush) {
+            const auto& cmd = a.storage.nvme_sq_staging[2];
+            CHECK(cmd.opcode == nvme::kFlush && cmd.nsid == 1 && cmd.cid == 2 && !cmd.prp1 && !cmd.control);
+        }
+    }
+    std::puts("PASS write policies, Flush status propagation and peer isolation");
+
     auto window = [&](unsigned width, unsigned n = 2) {
         upload();
         CHECK(!io::read_windowed_batches(d->batches, n, nullptr, width));

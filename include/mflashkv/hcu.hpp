@@ -79,8 +79,14 @@ inline constexpr int kProcessExitRequired = -EOWNERDEAD;
 
 // One CTA per device descriptor. The caller exclusively owns each link through finish
 // and keeps descriptors, inputs, outputs and every referenced registration live.
+// Operation::Write retains per-command FUA on both transports.
 [[nodiscard]] int submit_batches(const IoBatch* d_batches, uint32_t num_batches, hipStream_t stream,
                                  Operation op);
+// Use finish_batches for all three policies. Normal and BatchFlush require local
+// links (unsupported descriptors return NotCompleted). BatchFlush issues one
+// namespace Flush per nonempty IoBatch after all its data waves succeed.
+[[nodiscard]] int submit_write_batches(const IoBatch* d_batches, uint32_t num_batches, hipStream_t stream,
+                                       WritePolicy policy);
 [[nodiscard]] int finish_batches(const IoBatch* d_batches, uint32_t num_batches, hipStream_t stream,
                                  ReadPolicy policy = ReadPolicy::Fused);
 

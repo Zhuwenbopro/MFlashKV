@@ -16,6 +16,7 @@
 | `activate_link(&link)` | RoCE | Target 确认连接后，将 Prepared 切换到 Ready | 本地 Link 及重复激活均返回 `-EINVAL` |
 | `query_link_state(&link, &state)` | 两者 | 读取主机生命周期 Empty、Prepared、Ready、Closing 或 RecoveryRequired | 不等待 I/O。同步后另查设备上的 `state.fault` |
 | `submit_batches(d_batches, n, stream, op)` | 两者 | 向流提交内核，每条 Link 首次最多发出 `depth - 1` 个 4 KiB 请求 | `op` 为 Read 或 Write。每条 Link 从提交到完成由调用方独占 |
+| `submit_write_batches(d_batches, n, stream, policy)` | 本地，RoCE 仅支持 Fua | 选用 Normal、Fua 或 BatchFlush 写入 | 每条非空 Link 独立完成，仍需调用 `finish_batches` |
 | `finish_batches(d_batches, n, stream, policy)` | 两者 | 在流中处理完成队列、回填结果并继续剩余请求。读策略默认 Fused | 与提交使用同一组描述符和顺序依赖。返回 0 仅表示入流成功 |
 | `read_windowed_batches(d_batches, n, stream, window)` | 本地 HBM | 一个内核完成首次提交、回收、补发和排空 | 每条 Link 独占一个 QID，读完后直接检查结果，无须调用 `finish_batches` |
 | `close_link(&link)` | 两者 | 停止使用后释放单条链路资源 | 独占模式下已认领的 QID 不能直接重开。归还 Linux 驱动需要单独停止并卸载 Target |
@@ -61,7 +62,30 @@ int enqueue_read(const mflashkv::IoBatch* batches, uint32_t n, hipStream_t strea
 }
 ```
 
-将操作改成 `Operation::Write` 即可提交写请求。普通写使用 FUA。完成函数的可选读策略默认为 Fused。本地两种策略均按成功 CQE 搬运，RoCE 分别走合并读取和先取 CQ 的路径。完整示例见 [common.hpp](examples/hcu/common.hpp)、[read.cc](examples/hcu/read.cc) 和 [write.cc](examples/hcu/write.cc)。
+将操作改成 `Operation::Write` 即可提交逐条 FUA 写。完成函数的可选读策略默认为 Fused。本地两种读策略均按成功 CQE 搬运，RoCE 分别走合并读取和先取 CQ 的路径。完整示例见 [common.hpp](examples/hcu/common.hpp)、[read.cc](examples/hcu/read.cc) 和 [write.cc](examples/hcu/write.cc)。
+
+## 本地写入策略
+
+```cpp
+int enqueue_write(const mflashkv::IoBatch* batches, uint32_t n, hipStream_t stream) {
+    namespace io = mflashkv::hcu;
+    int rc = io::submit_write_batches(batches, n, stream, io::WritePolicy::BatchFlush);
+    if (rc) return rc;
+    return io::finish_batches(batches, n, stream);
+}
+```
+
+| WritePolicy | NVMe 数据写 | 成功条件 |
+|---|---|---|
+| `Normal` | 不设 FUA | 收到成功的写完成项。数据可能仍在 SSD 易失缓存中 |
+| `Fua` | 每条写设置 FUA | 逐条等待带 FUA 的写完成，与原接口相同 |
+| `BatchFlush` | 不设 FUA | 全部数据波成功后，再等该命名空间的 NVMe Flush 成功 |
+
+一次调用指定一种策略。传入非法策略时非空调用返回 `-EINVAL`。Normal 和 BatchFlush 仅支持本地 Link。若描述符中包含 RoCE Link，该条不发命令，健康链路的容量内结果为 `NotCompleted`。其他本地 Link 独立执行。
+
+BatchFlush 按非空 `IoBatch` 发一次 Flush。例如队深 1024 时，16,384 个请求分 17 波，最后仅追加一条 Flush。两条队列各有一个非空描述符时各发一条，即使它们属于同一命名空间。Flush 不提供跨队列原子性。它使用独立的 CID 和超时，计入 `nvme_submitted` 和相应门铃计数，不增加数据波数 `batches`。发布 SQ 前的 HDP 刷新用于让 SSD 看见命令和数据，无法替代 NVMe Flush。
+
+若有数据波失败或后续波被拒绝，BatchFlush 跳过 Flush，保留具体数据错误和未发请求的状态，将已成功的页改为 `TransportError`。Flush 返回 NVMe 错误时，整批返回该错误的 SC/SCT。Flush 超时或完成项损坏时，整批返回 `TransportError`。BatchFlush 中的数据或 Flush 设备错误会置位 `state.fault`。部分写可能已经生效，不能据此推断原值仍在。
 
 ## 本地 HBM 滑窗读
 
@@ -90,7 +114,7 @@ int read_four(const mflashkv::IoBatch* const d_batches[4], const hipStream_t str
 ## HIP Graph 和动态请求数
 
 1. 在捕获前打开所有 Link，分配固定地址的 `d_batches`、`d_items`、`d_count` 和 `d_results`。捕获 `enqueue_read` 中的两次入流，实例化一次。写操作另捕获一张图。
-2. 保持图中的 `n`、操作类型和读策略不变。在每次回放前按流顺序更新各条 Link 的请求及设备侧 `*d_count`。设为 0 可跳过这一条 Link。提交到完成之间不能改动请求和计数。
+2. 保持图中的 `n`、操作类型和读写策略不变。在每次回放前按流顺序更新各条 Link 的请求及设备侧 `*d_count`。设为 0 可跳过这一条 Link。提交到完成之间不能改动请求和计数。
 3. 例如四条 Link 的计数可以从 `{67, 131, 0, 0}` 变为 `{1023, 1024, 1025, 1041}`。深度 1024 时，2048 个请求自动分为 1023、1023、2 三波。容量必须足以覆盖实际请求。
 4. 等流或事件完成后检查逐请求结果。超时从发布每波命令开始，首波计入两次内核之间的计算和等待时间。捕获失败时结束捕获，丢弃无效图。
 
@@ -106,6 +130,6 @@ int read_four(const mflashkv::IoBatch* const d_batches[4], const hipStream_t str
 | TransportError | 超时、异常 CQE、网卡错误或已故障的 Link |
 | NotCompleted | 未提交或未完成，包括超容量或前一波失败后跳过的请求 |
 
-仅消费 `Success` 的读页。超容量时整条 Link 的这批请求被拒绝，只更新容量内的结果。非法请求会拒绝所在波。NVMe 返回错误时保留其他成功项，跳过后续波，链路仍可用。超时或 CQE 损坏会置位 `state.fault`，已确认的成功项保留，当前波中仍在途的请求变成 `TransportError`。停止使用故障链路，禁止把未确认的写当作未落盘而直接重试。其他 Link 各自独立。
+仅消费 `Success` 的读页。超容量时整条 Link 的这批请求被拒绝，只更新容量内的结果。非法请求会拒绝所在波。普通分波读、Normal 和 Fua 写在 NVMe 返回错误时保留其他成功项，跳过后续波，链路仍可用。超时或 CQE 损坏会置位 `state.fault`，当前波中仍在途的请求变成 `TransportError`。BatchFlush 的整批失败语义见[本地写入策略](#本地写入策略)。停止使用故障链路，禁止把未确认的写当作未落盘而直接重试。其他 Link 各自独立。
 
 `query_link_state` 返回主机侧生命周期。停止提交并释放引用该链路的 Graph 后，使用 `close_link` 释放本地 Link。远端可先调用 `unregister_buffer` 和 `close_link`，或用 `close_context` 统一释放。清理失败时保留相关内存，若返回 `kProcessExitRequired` 则按后端约定退出进程。最后单独停止 Target。旧实验驱动的 `Session` 不参与以上流程。

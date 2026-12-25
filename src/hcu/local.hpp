@@ -73,7 +73,8 @@ __device__ inline bool submit_local(DeviceLink* q, const Lanes& L, Operation op,
     for (uint32_t i = L.rank; i < n; i += L.size) {
         nvme::Command cmd{};
         nvme::fill_rw(cmd, write ? nvme::kWrite : nvme::kRead, nvme::advance_cid(cid, i), nv.nsid,
-                      q->remote.memory.data_dma[i], nv.first_block + req[i].block_id, kBlockBytes / nv.lba_bytes);
+                      q->remote.memory.data_dma[i], nv.first_block + req[i].block_id, kBlockBytes / nv.lba_bytes,
+                      q->state.write_policy == WritePolicy::Fua);
         sq[nvme::ring_advance(sq_tail, i, nv.depth)] = cmd;
         results[i] = {IoCode::Pending, 0, 0, 0};
     }
@@ -97,7 +98,8 @@ __device__ inline bool submit_local(DeviceLink* q, const Lanes& L, Operation op,
 // finished a request's DMA before it posts the CQE, so a read's slot is copied
 // to the application page once its CQE reports success.
 __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& L, const SubmitState& wave,
-                                          const IoRequest* req, IoStatus* results, uint32_t* seen) {
+                                          const IoRequest* req, IoStatus* results, uint32_t* seen,
+                                          bool flushing = false) {
     const auto& nv = q->remote.nvme;
     const auto* cq = reinterpret_cast<const nvme::Completion*>(q->remote.memory.cq.addr);
     const uint32_t depth = nv.depth;
@@ -137,6 +139,8 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& L, const S
             const uint32_t status = uint32_t(entry >> 48);
             const uint32_t i = nvme::cid_slot(uint16_t(entry >> 32), wave.base_cid);
             bad = uint16_t(entry >> 16) != nv.qid || uint16_t(entry) >= depth || i >= wave.count;
+            // Flush is the only outstanding command on this exclusive queue.
+            bad |= flushing && uint16_t(entry) != q->state.nvme.sq_tail;
             if (!bad) {
                 const uint32_t bit = 1u << (i % 32);
                 bad = (atomicOr(&seen[i / 32], bit) & bit) != 0;
@@ -184,5 +188,29 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& L, const S
     const uint32_t errors = L.shared->errors;
     sync();
     return errors ? WaveResult::NvmeError : WaveResult::Success;
+}
+
+// All data waves have drained. Reuse result 0 (already successful) for the
+// single Flush CQE so that a device error retains its exact SC/SCT.
+__device__ inline WaveResult flush_local(DeviceLink* q, IoStatus* results, uint32_t* seen) {
+    __shared__ Scratch scratch;
+    const auto L = group(&scratch);
+    if (!L.rank) {
+        auto& cursor = q->state.nvme;
+        nvme::Command cmd{};
+        cmd.opcode = nvme::kFlush;
+        cmd.nsid = q->remote.nvme.nsid;
+        cmd.cid = cursor.next_cid;
+        reinterpret_cast<nvme::Command*>(q->remote.memory.sq.addr)[cursor.sq_tail] = cmd;
+        const uint32_t tail = nvme::ring_advance(cursor.sq_tail, 1, q->remote.nvme.depth);
+        publish_sq(q, tail);
+        cursor.sq_tail = tail;
+        cursor.next_cid = nvme::advance_cid(cmd.cid, 1);
+        q->state.submit = {1, cmd.cid, Operation::Write, wall_clock64() + q->timeout_ticks};
+        ++q->statistics.nvme_submitted;
+        ++q->statistics.sq_doorbells;
+    }
+    sync();
+    return finish_local(q, L, q->state.submit, nullptr, results, seen, true);
 }
 } // namespace mflashkv::hcu::detail::local

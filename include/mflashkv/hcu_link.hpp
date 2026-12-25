@@ -14,6 +14,8 @@ struct ibv_mr;
 #endif
 
 namespace mflashkv::hcu {
+enum class WritePolicy : uint32_t { Normal, Fua, BatchFlush };
+
 struct IoContext;
 namespace detail {
 enum class WaveResult { Success, NvmeError, TransportError };
@@ -103,6 +105,7 @@ struct LinkStateDevice {
     NicState nic{};
     SubmitState submit{};
     uint32_t fault = 0;
+    WritePolicy write_policy = WritePolicy::Fua; // retained across all waves until finish
 };
 enum class LinkTransport : uint32_t { None, RoCE, Local };
 struct DeviceLink : IoLinkDevice {

@@ -34,6 +34,7 @@ struct alignas(16) Completion {
     uint16_t cid;
     uint16_t status;
 };
+inline constexpr uint8_t kFlush = 0x00;
 inline constexpr uint8_t kWrite = 0x01;
 inline constexpr uint8_t kRead = 0x02;
 inline constexpr uint16_t kForceUnitAccess = 1u << 14;
@@ -72,7 +73,7 @@ MFLASH_NVME_FN inline void fill_rw(
     __gm__
 #endif
     Command& cmd, uint8_t opcode, uint16_t cid, uint32_t nsid, uint64_t dma,
-    uint64_t block, uint32_t lbas)
+    uint64_t block, uint32_t lbas, bool fua = true)
 {
     cmd.opcode = opcode;
     cmd.cid = cid;
@@ -80,7 +81,7 @@ MFLASH_NVME_FN inline void fill_rw(
     cmd.prp1 = dma;
     cmd.slba = block * lbas;
     cmd.nlb = uint16_t(lbas - 1);
-    cmd.control = opcode == kWrite ? kForceUnitAccess : 0;
+    cmd.control = opcode == kWrite && fua ? kForceUnitAccess : 0;
     return;
 }
 #undef MFLASH_NVME_FN
