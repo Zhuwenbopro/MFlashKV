@@ -16,5 +16,8 @@
 *.bin
 *.log
 ABORT
+armed.once
+write.started
+CANCEL
 __pycache__/
 *.pyc

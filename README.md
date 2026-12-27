@@ -15,7 +15,8 @@ HCU 后端以 4 KiB 为单位读写 NVMe SSD。每个 IoLink 对应一对独立�
 | `make target-hbm-hcu TRANSPORT=local` | 构建本地 Target 和 HIP HBM 管理程序 |
 | `make target-hbm-hcu TRANSPORT=local KFD=1 MF_SITE_DIR="$MF_SITE_DIR"` | 使用 DTK 驱动的 KFD peer 接口注册 HBM，详见 [KFD 配置](target/README.md#hcu-local-kfd) |
 | `make -C src/hcu read-hbm-mq LOCAL_ONLY=1 DEPTH=1024` | 仅构建四队列 HBM 只读验证程序 |
-| `make test-hcu` | CPU 模拟多队列、完成状态和错误路径 |
+| `make -C src/hcu write-hbm-mq LOCAL_ONLY=1 DEPTH=1024` | 仅构建[多盘并发写客户端](docs/hcu-batchflush.md)，实际写入需要外部备份与恢复 |
+| `make test-hcu` | CPU 模拟多队列、完成状态和错误路径，验证写入范围与离线统计（需要 Python 3） |
 | `make -C src/hcu test-device LOCAL_ONLY=1 DEPTH=1024` | 用 HCU 上的模拟队列验证异常隔离和 HIP Graph，无需 SSD 或 Target |
 | `make test` | 运行新版和历史实验的完整无盘回归 |
 
@@ -35,6 +36,8 @@ Target 独占控制器。仅在可独占的离线实验盘上使用，确认该�
 **验证范围**　在 DTK 26.04、gfx938、Linux 4.19 上完成单盘多队列只读验证。KFD 路径的四条 I/O 队列深度分别为 256、512、1024、1024。71 轮共读 272,074 个 4 KiB 页，覆盖 1 GiB 全零窗口，HCU 在设备侧核对结果、SQE 和队列状态。测试时出现两条驱动标为忽略的 NBIO 信息，事后 PCIe AER 和 HCU RAS 错误计数均为零。
 
 后续 [KFD 读写与异常验证](docs/hcu-p0.md) 覆盖单盘和双盘活跃负载、每盘两条队列、16,778 对离散写入读回、HIP Graph 动态计数、真实超时隔离和 WRR 配置回读。未测远端访问、WRR 长期带宽份额和掉电恢复。
+
+[四盘 BatchFlush 实测](docs/hcu-batchflush.md) 在一张 gfx938 上为每块盘分配一个独立 stream 和两条队列。共写 4 GiB，按四轮共同用时计算为 20.57 GiB/s。文档列出各盘的批次延迟、计时边界及读回校验方法。
 
 ## 历史实验
 

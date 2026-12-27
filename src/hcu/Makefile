@@ -28,6 +28,13 @@ all: $(BUILD)/libmflashkv_hcu.a $(EXAMPLES)
 # Build only. The opt-in test requires an HBM target and a known zero-filled window.
 .PHONY: read-hbm-mq
 read-hbm-mq: $(BUILD)/read_hbm_mq
+# Build only. Never launch the destructive client from make.
+.PHONY: write-hbm-mq
+write-hbm-mq: $(BUILD)/write_hbm_mq
+$(BUILD)/write_hbm_mq.o: $(ROOT)/tests/hcu/write_hbm_mq.cc $(ROOT)/tests/hcu/write_plan.hpp Makefile | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread -c $< -o $@
+$(BUILD)/write_hbm_mq: $(BUILD)/write_hbm_mq.o $(BUILD)/libmflashkv_hcu.a
+	$(HIPCC) $(HIPFLAGS) $(LDFLAGS) -pthread $^ $(HOST_LIBS) $(LDLIBS) -o $@
 # Opt-in device regression. All rings, doorbells and payloads are in HIP allocations.
 .PHONY: test-device
 test-device: $(BUILD)/device_regression
@@ -56,5 +63,8 @@ test: | $(BUILD)
 	$(CXX) $(TESTFLAGS) -DMFLASHKV_CPU_TEST -DMFLASHKV_HCU_LOCAL_ONLY -x c++ -fsyntax-only batch_kernels.hip
 	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/queues.cpp -o $(BUILD)/queues
 	timeout 60 $(BUILD)/queues
+	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/write_plan.cpp -o $(BUILD)/write_plan
+	$(BUILD)/write_plan
+	python3 -B $(ROOT)/tests/hcu/test_analyze_writes.py
 
 -include $(wildcard $(BUILD)/*.d)
