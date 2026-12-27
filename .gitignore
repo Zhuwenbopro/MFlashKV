@@ -18,6 +18,8 @@
 ABORT
 armed.once
 write.started
+read.started
+tests/hcu/multi_hcu/timeline.html
 CANCEL
 __pycache__/
 *.pyc

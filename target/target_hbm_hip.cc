@@ -6,6 +6,7 @@
 #else
 #include <hsa/hsa_ext_amd.h>
 #endif
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -25,7 +26,7 @@ static bool hip_ok(hipError_t status, const char* operation) {
     return false;
 }
 /* The initiator opens the allocation through the HIP IPC handle and checks the GPU UUID. */
-static bool bind_hbm(int fd, int gpu, void* buffer, mflashkv_hbm_request request) {
+static bool bind_hbm(int fd, int gpu, void* buffer, mflashkv_hbm_request request, bool& needs_stop) {
     mflashkv_local_hbm h{};
     hipIpcMemHandle_t ipc;
     hipUUID uuid;
@@ -53,19 +54,32 @@ static bool bind_hbm(int fd, int gpu, void* buffer, mflashkv_hbm_request request
     k.devfn = (device << 3) | function;
     k.ipc = h.ipc;
     const int rc = ioctl(fd, MFLASHKV_LOCAL_SET_KFD, &k);
+    // A failed KFD rollback can leave a peer pinned even on the first bind.
+    // EBUSY from another owner must never trigger a controller stop.
+    if (rc && errno == EIO)
+        needs_stop = true;
 #else
     const int rc = ioctl(fd, MFLASHKV_LOCAL_SET_HBM, &h);
 #endif
-    if (rc)
+    if (rc) {
         std::perror("bind HBM");
-    return rc == 0;
+        return false;
+    }
+    needs_stop = true;
+#ifdef MFLASHKV_HCU_KFD
+    std::printf("KFD HBM: index=%u qid=%u uncached=1 bytes=%zu gpu=%d bdf=%04x:%02x:%02x.%x\n",
+                request.index, request.qid, size_t(MFLASHKV_KFD_BYTES), gpu, domain, bus, device, function);
+#endif
+    return true;
 }
-static int number(const char* text, int maximum) {
+static int number(const char* text, int maximum, const char** after_colon = nullptr) {
     char* end;
     errno = 0;
     const long value = std::strtol(text, &end, 10);
-    if (errno || !*text || *end || value < 0 || value > maximum)
+    if (errno || end == text || *end != (after_colon ? ':' : '\0') || value < 0 || value > maximum)
         return -1;
+    if (after_colon)
+        *after_colon = end + 1;
     return int(value);
 }
 int main(int argc, char** argv) {
@@ -75,31 +89,37 @@ int main(int argc, char** argv) {
     const size_t bytes = MFLASHKV_HBM_BYTES;
 #endif
     static void* buffers[MFLASHKV_QPS];
-    static bool selected[MFLASHKV_QPS];
+    int queue_gpu[MFLASHKV_QPS];
+    std::fill_n(queue_gpu, MFLASHKV_QPS, -1);
     static mflashkv_request request;
-    bool bound = false;
+    bool needs_stop = false;
     int fd = -1, result = 1;
     unsigned int count = 0;
-    if (argc < 3) {
-        std::fprintf(stderr, "target_hbm_hip GPU INDEX [QID ...]\n");
+    const bool multi = argc > 1 && !std::strcmp(argv[1], "--multi");
+    if (argc < 3 || (multi && argc == 3)) {
+        std::fprintf(stderr, "target_hbm_hip GPU INDEX [QID ...]\n"
+                             "target_hbm_hip --multi INDEX GPU:QID [GPU:QID ...]\n");
         return 2;
     }
-    const int gpu = number(argv[1], 65535), index = number(argv[2], MFLASHKV_MAX_TARGETS - 1);
-    if (gpu < 0 || index < 0)
+    const int single_gpu = multi ? -1 : number(argv[1], 65535);
+    const int index = number(argv[2], MFLASHKV_MAX_TARGETS - 1);
+    if ((!multi && single_gpu < 0) || index < 0)
         return 2;
     for (int n = 3; n < argc; n++) {
-        const int qid = number(argv[n], MFLASHKV_QPS);
-        if (qid <= 0 || selected[qid - 1])
+        const char* text = argv[n];
+        const int gpu = multi ? number(text, 65535, &text) : single_gpu;
+        const int qid = number(text, MFLASHKV_QPS);
+        if (gpu < 0 || qid <= 0 || queue_gpu[qid - 1] >= 0)
             return 2;
-        selected[qid - 1] = true;
+        queue_gpu[qid - 1] = gpu;
     }
     struct sigaction action {};
     action.sa_handler = stop_signal;
     sigemptyset(&action.sa_mask);
     sigaction(SIGINT, &action, nullptr);
     sigaction(SIGTERM, &action, nullptr);
-    if (!hip_ok(hipSetDevice(gpu), "hipSetDevice"))
-        return 1;
+    // All QIDs of one controller share the same KFD owner process and file.
+    // The HIP device and IPC allocation, however, are specific to each QID.
     {
         const char* device = std::getenv("MFLASHKV_TARGET_DEVICE");
         fd = open(device ? device : "/dev/mflashkv_target", O_RDWR | O_CLOEXEC);
@@ -108,7 +128,10 @@ int main(int argc, char** argv) {
         std::perror("open target");
         goto cleanup;
     }
-    if (argc == 3) {
+    {
+        int visible = 0;
+        if (!hip_ok(hipGetDeviceCount(&visible), "get visible GPU count"))
+            goto cleanup;
         request.index = index;
         request.qid = 1;
         if (ioctl(fd, MFLASHKV_QUERY, &request)) {
@@ -119,16 +142,23 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "invalid initialized queue count: %u\n", request.initialized_qps);
             goto cleanup;
         }
-        for (unsigned int i = 0; i < request.initialized_qps; i++)
-            selected[i] = true;
+        if (argc == 3)
+            std::fill_n(queue_gpu, request.initialized_qps, single_gpu);
+        for (unsigned int i = 0; i < MFLASHKV_QPS; ++i) {
+            if (queue_gpu[i] >= 0 && (i >= request.initialized_qps || queue_gpu[i] >= visible)) {
+                std::fprintf(stderr, "unavailable GPU or QID: gpu=%d index=%d qid=%u\n", queue_gpu[i], index, i+1);
+                goto cleanup;
+            }
+        }
     }
     for (unsigned int i = 0; i < MFLASHKV_QPS; i++)
-        if (selected[i]) {
+        if (queue_gpu[i] >= 0) {
+            const int gpu = queue_gpu[i];
             mflashkv_hbm_request h{};
             h.index = index;
             h.qid = i + 1;
             h.dma_buf_fd = -1;
-            if (stopping)
+            if (stopping || !hip_ok(hipSetDevice(gpu), "select queue GPU"))
                 goto cleanup;
 #ifdef MFLASHKV_HCU_KFD
             if (!hip_ok(hipExtMallocWithFlags(&buffers[i], bytes, hipDeviceMallocUncached), "uncached HBM"))
@@ -143,9 +173,8 @@ int main(int argc, char** argv) {
                 !hip_ok(hipDeviceSynchronize(), "initialize synchronization"))
                 goto cleanup;
 #ifdef MFLASHKV_HCU_KFD
-            if (!bind_hbm(fd, gpu, buffers[i], h))
+            if (!bind_hbm(fd, gpu, buffers[i], h, needs_stop))
                 goto cleanup;
-            std::printf("KFD HBM: index=%d qid=%u uncached=1 bytes=%zu\n", index, i+1, bytes);
 #else
             uint64_t offset = 0;
             /* The runtime exports the whole allocation, which it may have rounded up.
@@ -157,22 +186,27 @@ int main(int argc, char** argv) {
                     (void)hsa_amd_portable_close_dmabuf(h.dma_buf_fd);
                 goto cleanup;
             }
-            const bool ok = bind_hbm(fd, gpu, buffers[i], h);
+            const bool ok = bind_hbm(fd, gpu, buffers[i], h, needs_stop);
             (void)hsa_amd_portable_close_dmabuf(h.dma_buf_fd);
             if (!ok)
                 goto cleanup;
 #endif
-            bound = true;
             ++count;
         }
-    std::printf("HBM READY: gpu=%d index=%d buffers=%u bytes=%zu export=hip\n", gpu, index, count, count * bytes);
+    if (stopping)
+        goto cleanup;
+    if (multi)
+        std::printf("HBM READY: gpu=multi index=%d buffers=%u bytes=%zu export=hip\n", index, count, count * bytes);
+    else
+        std::printf("HBM READY: gpu=%d index=%d buffers=%u bytes=%zu export=hip\n",
+                    single_gpu, index, count, count * bytes);
     std::fflush(stdout);
     result = 0;
     while (!stopping) {
         unsigned int i = 0;
         sleep(1);
         request.index = index;
-        while (i < MFLASHKV_QPS && !selected[i])
+        while (i < MFLASHKV_QPS && queue_gpu[i] < 0)
             i++;
         request.qid = i + 1;
         if (ioctl(fd, MFLASHKV_QUERY, &request)) {
@@ -186,7 +220,7 @@ int main(int argc, char** argv) {
 cleanup:
     /* Never release the allocation while SSD/RNIC DMA could still use it.
      * A failed stop deliberately keeps this owner alive for recovery. */
-    if (bound) {
+    if (needs_stop) {
         std::memset(&request, 0, sizeof(request));
         request.index = index;
         while (ioctl(fd, MFLASHKV_STOP, &request)) {
@@ -197,7 +231,8 @@ cleanup:
     if (fd >= 0)
         close(fd);
     for (unsigned int i = 0; i < MFLASHKV_QPS; i++)
-        if (buffers[i] && !hip_ok(hipFree(buffers[i]), "hipFree"))
+        if (buffers[i] && (!hip_ok(hipSetDevice(queue_gpu[i]), "select GPU for release") ||
+                           !hip_ok(hipFree(buffers[i]), "hipFree")))
             result = 1;
     return result;
 }

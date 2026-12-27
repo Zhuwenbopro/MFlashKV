@@ -35,6 +35,11 @@ $(BUILD)/write_hbm_mq.o: $(ROOT)/tests/hcu/write_hbm_mq.cc $(ROOT)/tests/hcu/wri
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread -c $< -o $@
 $(BUILD)/write_hbm_mq: $(BUILD)/write_hbm_mq.o $(BUILD)/libmflashkv_hcu.a
 	$(HIPCC) $(HIPFLAGS) $(LDFLAGS) -pthread $^ $(HOST_LIBS) $(LDLIBS) -o $@
+# Build only. The supervisor supplies device identities, ranges and image FDs.
+.PHONY: multi-hcu
+multi-hcu: $(BUILD)/multi_hcu
+$(BUILD)/multi_hcu: $(ROOT)/tests/hcu/multi_hcu/bench.cc $(BUILD)/libmflashkv_hcu.a Makefile
+	$(HIPCC) -x hip $(CPPFLAGS) $(CXXFLAGS) $(HIPFLAGS) -pthread $< -x none $(BUILD)/libmflashkv_hcu.a $(LDFLAGS) $(HOST_LIBS) $(LDLIBS) -o $@
 # Opt-in device regression. All rings, doorbells and payloads are in HIP allocations.
 .PHONY: test-device
 test-device: $(BUILD)/device_regression
@@ -65,6 +70,9 @@ test: | $(BUILD)
 	timeout 60 $(BUILD)/queues
 	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/write_plan.cpp -o $(BUILD)/write_plan
 	$(BUILD)/write_plan
+	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/hbm_owner.cpp -o $(BUILD)/hbm_owner
+	timeout 10 $(BUILD)/hbm_owner
 	python3 -B $(ROOT)/tests/hcu/test_analyze_writes.py
+	python3 -B $(ROOT)/tests/hcu/multi_hcu/test_analyze.py
 
 -include $(wildcard $(BUILD)/*.d)

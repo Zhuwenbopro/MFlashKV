@@ -51,6 +51,22 @@ build/hcu-local/gfx938/d1024/read_hbm_mq "$HCU_BDF" --read-zero-1g "$FIRST_4K_BL
 
 The test fills application pages and HBM slots with distinct nonzero values before each round. It checks both on the HCU and returns only status and counters. After the client exits, stop the owner with SIGTERM. It calls STOP and waits for the controller to quiesce before freeing HBM. Confirm successful shutdown before unloading the module and restoring the native driver. A revoked mapping or unverifiable release retains the module for recovery.
 
+#### Multiple HCUs on one controller
+
+Run one owner per controller. All KFD registrations for that controller must share the same process and open target file. With `hbm=1 queue_count=8 queue_depth=1024` on an offline controller at target index 0, the following owner allocates one queue pair per visible HCU.
+
+```sh
+target/target_hbm_hip --multi 0 0:1 1:2 2:3 3:4 4:5 5:6 6:7 7:8
+```
+
+Each `GPU:QID` uses a zero-based HIP device ordinal in the owner's visibility list and a one-based controller QID. A GPU may appear several times with distinct QIDs. Check the PCI addresses in the `KFD HBM` lines and wait for `HBM READY` before opening any links. Each client claims its assigned QID on the matching physical HCU. A client restricted to one visible HCU uses its own ordinal 0. The local link checks the GPU UUID before claiming the queue.
+
+**QIDs isolate queue state and staging slots only.** They share the SSD namespace. The client assigns disjoint write ranges in 4 KiB blocks with `LocalLinkOptions::first_block` and `block_count`. A zero count covers the remaining range. For cross-device verification, finish all writes and flushes before reading another card's blocks. Plan the read ranges in advance and enforce write bounds in the application if a link spans several regions. Back up the authorized test extent and its guards before takeover.
+
+Drain all streams and close every client link before sending SIGTERM to the owner. It retries controller STOP while links are in use and frees allocations on their respective HCUs only after STOP succeeds. Keep the owner alive if shutdown stalls. After it exits successfully, unload the target, restore the native driver and verify the data. Restore any original bytes changed by the test and check the saved ranges and guards again.
+
+`make test-hcu` runs the [CPU owner regression](../tests/hcu/hbm_owner.cpp) with simulated HIP allocations and target calls. It exercises queue assignments, invalid plans, partial registration and STOP retries without opening a device.
+
 ## CUDA, HIP and MUSA / verbs
 
 The target uses OFED headers by default. Set `OFED=` to build against in-tree verbs headers. Supply `hca` (or `ssd_hcas`) and `gid_index` at module load for RoCE. Local access also works with both parameters omitted. `port` defaults to 1. On the initiator, CUDA and MUSA callers select the HCA and GID index. HIP callers select the HCA and rocm-xio chooses the GID on port 1.
