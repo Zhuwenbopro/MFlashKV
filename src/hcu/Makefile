@@ -25,6 +25,16 @@ EXAMPLES := $(addprefix $(BUILD)/,read write local_latency)
 
 .PHONY: all test
 all: $(BUILD)/libmflashkv_hcu.a $(EXAMPLES)
+# Optional local-only, synchronous C ABI for PyTorch. No libtorch build dependency.
+.PHONY: torch-bridge
+ifeq ($(LOCAL_ONLY),1)
+torch-bridge: $(BUILD)/libmflashkv_torch.so
+$(BUILD)/libmflashkv_torch.so: $(BUILD)/torch_bridge.o $(BUILD)/libmflashkv_hcu.a
+	$(HIPCC) $(HIPFLAGS) -shared $(LDFLAGS) $^ $(HOST_LIBS) $(LDLIBS) -o $@
+else
+torch-bridge:
+	$(MAKE) LOCAL_ONLY=1 torch-bridge
+endif
 # Build only. The opt-in test requires an HBM target and a known zero-filled window.
 .PHONY: read-hbm-mq
 read-hbm-mq: $(BUILD)/read_hbm_mq

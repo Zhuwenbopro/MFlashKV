@@ -10,6 +10,7 @@ HCU 后端以 4 KiB 为单位读写 NVMe SSD。每个 IoLink 对应一对独立�
 |---|---|
 | `make hcu DEPTH=1024` | 构建本地和 RoCE 发起端、静态库及示例 |
 | `make hcu-local DEPTH=1024` | 构建只使用本地 SSD 的发起端和示例，免安装 verbs |
+| `make -C src/hcu torch-bridge LOCAL_ONLY=1 DEPTH=1024` | 构建 [PyTorch HCU Tensor 读写接口](docs/hcu-torch.md)，使用已配置的本地 HBM 队列 |
 | `make target TRANSPORT=local` | 构建本地 Target 模块和 target_ctl |
 | `make target TRANSPORT=verbs` | 构建带 RoCE 的 Target |
 | `make target-hbm-hcu TRANSPORT=local` | 构建本地 Target 和 HIP HBM 管理程序 |
