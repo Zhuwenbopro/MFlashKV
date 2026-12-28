@@ -1,5 +1,7 @@
 # HiSparse C4 SSD 回填实验
 
+如需验证 DDR 和模拟 SSD 共用逻辑槽的路径，请使用 [HiSparse 分层 C4 存储池](hisparse-tiered.md)。两者的盘上布局不同。
+
 [实现](../python/mflashkv/hisparse_c4.py)对接 SGLang 0.5.18 的 DeepSeek V4 C4 缺页计划。它在一层的设备槽中回填缺页。本模块未接管模型调度或 GPU 图捕获，未提供完整的 HiSparse SSD 后端。
 
 ## 数据布局与调用

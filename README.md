@@ -4,6 +4,8 @@ HCU 后端以 4 KiB 为单位读写 NVMe SSD。每个 IoLink 对应一对独立�
 
 ## HCU
 
+DeepSeek V4 的 [HiSparse 分层 C4 存储池](docs/hisparse-tiered.md)用内存模拟 SSD，按层验证 DDR LRU 和 HBM 缺页回填。[HCU 版](docs/hisparse-device.md)将换入路径移到设备端，目标是支持完整的 Decode Graph 回放。HCU 实机回放和整模验证仍待完成。
+
 从仓库根目录选择构建目标。源码已经放在仓库中，构建时无需联网。
 
 | 命令 | 用途 |

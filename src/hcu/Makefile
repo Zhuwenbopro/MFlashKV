@@ -26,10 +26,13 @@ EXAMPLES := $(addprefix $(BUILD)/,read write local_latency)
 .PHONY: all test
 all: $(BUILD)/libmflashkv_hcu.a $(EXAMPLES)
 
-# Optional PyTorch helpers. Neither target opens an SSD.
-.PHONY: hicache-scatter hisparse-c4
+# Optional PyTorch helpers. None of these targets opens an SSD.
+.PHONY: hicache-scatter hisparse-c4 hisparse-device
 hicache-scatter: $(BUILD)/libmflashkv_scatter.so
 hisparse-c4: $(BUILD)/libmflashkv_c4.so
+hisparse-device: $(BUILD)/libmflashkv_c4_device.so
+$(BUILD)/libmflashkv_c4_device.so: c4_device.hip c4_crc.hpp Makefile | $(BUILD)
+	$(HIPCC) -std=c++17 -O3 -fPIC $(HIPFLAGS) -shared $(LDFLAGS) $< -o $@
 $(BUILD)/libmflashkv_scatter.so: hicache_scatter.hip Makefile | $(BUILD)
 	$(HIPCC) -std=c++17 -O3 -fPIC $(HIPFLAGS) -shared $(LDFLAGS) $< -o $@
 $(BUILD)/libmflashkv_c4.so: hisparse_c4.hip hisparse_c4.hpp Makefile | $(BUILD)
