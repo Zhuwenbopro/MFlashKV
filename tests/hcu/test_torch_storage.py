@@ -61,6 +61,46 @@ class StorageTest(unittest.TestCase):
                 HcuStorage(**self.opts, read_mode=mode)
         self.lib.mf_torch_open.assert_not_called()
 
+    def test_metadata_is_selected_once_per_queue(self):
+        kernel = self.lib.mf_torch_open_kernel_metadata
+        kernel.side_effect = self.lib.mf_torch_open.side_effect
+        with HcuStorage(**self.opts, metadata_mode="kernel", writable=True) as q:
+            self.lib.mf_torch_open.assert_not_called()
+            x = self.tensor()
+            q.read_into(x)
+            q.read_pages_into(x, [5])
+            q.write(x)
+            self.assertEqual(self.lib.mf_torch_read.call_count, 2)
+            self.lib.mf_torch_io.assert_called_once_with(q._handle, 0x40000, 4096, 0, 99, 1)
+        kernel.assert_called_once()
+        self.assertEqual(kernel.call_args.args[:-1], (b"/dev/mflashkv_target", 2, 0, 1, 2048, 8))
+        self.lib.mf_torch_close.assert_called_once()
+
+    def test_metadata_rejects_invalid_modes_and_old_library(self):
+        for value in ("", "Kernel", "auto", None, True, []):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "metadata_mode"):
+                HcuStorage(**self.opts, metadata_mode=value)
+        self.lib.mf_torch_open_kernel_metadata.assert_not_called()
+        self.lib.mf_torch_open.assert_not_called()
+        del self.lib.mf_torch_open_kernel_metadata
+        with self.assertRaisesRegex(RuntimeError, "updated"):
+            HcuStorage(**self.opts, metadata_mode="kernel")
+        self.lib.mf_torch_open.assert_not_called()
+        with HcuStorage(**self.opts), HcuStorage(**self.opts, metadata_mode="copy"):
+            self.assertEqual(self.lib.mf_torch_open.call_count, 2)
+
+    def test_metadata_retries_partial_open_cleanup(self):
+        def failed(*args):
+            self.lib.mf_torch_open.side_effect(*args)
+            return -errno.EIO
+
+        self.lib.mf_torch_open_kernel_metadata.side_effect = failed
+        with self.assertRaises(OSError) as error:
+            HcuStorage(**self.opts, metadata_mode="kernel")
+        self.assertEqual(error.exception.errno, errno.EIO)
+        self.lib.mf_torch_close.assert_called_once()
+        self.lib.mf_torch_open.assert_not_called()
+
     def test_stream_offset_and_close(self):
         x = self.tensor(4096)
         with HcuStorage(**self.opts, writable=True) as q:

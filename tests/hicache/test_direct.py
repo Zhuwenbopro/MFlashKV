@@ -159,8 +159,11 @@ class DirectTest(unittest.TestCase):
         self.assertEqual(backend._stage.used, 0)
 
     def test_direct_gather_mirrors_and_scatters_to_both_pools(self):
-        backend = self.seed(min_bytes=9 * 4096)
+        backend = self.seed(min_bytes=9 * 4096, verify_crc=True)
+        backend._event = Mock()
         self.read(backend)
+        self.assertIs(backend._event.call_args.kwargs["crc_checked"], True)
+        self.assertIs(backend._event.call_args.kwargs["crc_ok"], True)
         self.assertEqual(self.hcu.call_args.kwargs["qid"], 1)
         self.assertFalse(self.hcu.call_args.kwargs["writable"])
         self.assertEqual(self.hbm.reads, [[4, 5, 2, 3, 0, 1, 8, 7, 6]])
@@ -215,6 +218,162 @@ class DirectTest(unittest.TestCase):
         self.assertIn("CRC mismatch", logs.output[0])
         self.assertEqual(backend._stage.used, 0)
         self.assertEqual(self.queue.read_into.call_count, 6)
+
+    def test_verify_crc_strict_boolean_before_open(self):
+        for value in (None, 0, 1, "false", "0", []):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "verify_crc"):
+                self.backend(verify_crc=value)
+        self.hcu.assert_not_called()
+        self.host.assert_not_called()
+
+    def test_omitted_verify_crc_checks_direct_reads(self):
+        backend = self.seed()
+        backend._event = Mock()
+        self.read(backend)
+        self.scatter.crc32.assert_called_once()
+        args, trace = backend._event.call_args
+        self.assertEqual(args, ("direct",))
+        self.assertIs(trace["crc_checked"], True)
+        self.assertIs(trace["crc_ok"], True)
+
+    def test_copy_without_crc_still_publishes_mirror_and_stage(self):
+        backend = self.seed(verify_crc=False)
+        backend._event = Mock()
+        self.hbm.corrupt = True  # Changes only padding, not the useful bytes.
+        self.read(backend)
+        self.scatter.crc32.assert_not_called()
+        self.queue.read_into.assert_not_called()
+        self.assertGreater(backend._stage.used, 0)
+        args, trace = backend._event.call_args
+        self.assertEqual(args, ("direct",))
+        self.assertEqual(trace["mirror_mode"], "copy")
+        self.assertIs(trace["crc_checked"], False)
+        self.assertIsNone(trace["crc_ok"])
+
+    def test_kernel_without_crc_and_old_library_fallback(self):
+        mirror = Mock()
+
+        def publish(data, pages, expected, *, verify_crc):
+            self.assertIs(verify_crc, False)
+            for target, start, offset, width, _ in pages:
+                target.view(-1)[start:start + width].copy_(data[offset:offset + width])
+            return direct.CRC_SKIPPED
+
+        mirror.run.side_effect = publish
+        with patch.object(direct, "KernelMirror", return_value=mirror):
+            backend = self.seed(mirror_mode="kernel", verify_crc=False)
+        backend._event = Mock()
+        for mode in ("kernel", "copy"):
+            if mode == "copy":
+                mirror.run.side_effect = None
+                mirror.run.return_value = None  # Native copy-only entry point absent.
+                for pool in self.pools.values():
+                    pool.kv_buffer.fill_(0xEF)
+            self.read(backend)
+            args, trace = backend._event.call_args
+            self.assertEqual(args, ("direct",))
+            self.assertEqual(trace["mirror_mode"], mode)
+            self.assertIs(trace["crc_checked"], False)
+            self.assertIsNone(trace["crc_ok"])
+        self.scatter.crc32.assert_not_called()
+        self.queue.read_into.assert_not_called()
+
+    def test_disable_direct_crc_does_not_disable_host_crc(self):
+        backend = self.seed(verify_crc=False, route="host")
+        backend._event = Mock()
+        self.read(backend)
+        args, trace = backend._event.call_args
+        self.assertEqual(args, ("host",))
+        self.assertIs(trace["crc_checked"], True)
+        self.assertIs(trace["crc_ok"], True)
+        self.ddr.corrupt = True
+        with self.assertLogs("mflashkv.hicache_direct", "ERROR") as logs:
+            self.read(backend)
+        self.assertIn("CRC mismatch", logs.output[0])
+        self.assertEqual(self.queue.read_into.call_count, 6)
+        self.assertEqual(backend._stage.used, 0)
+
+    def test_disable_direct_crc_preserves_read_and_mirror_errors(self):
+        mirror = Mock()
+        with patch.object(direct, "KernelMirror", return_value=mirror):
+            backend = self.seed(mirror_mode="kernel", verify_crc=False)
+        backend._event = Mock()
+        plan = backend._plan(self.requests)
+        with patch.object(self.hbm, "read_pages_into", side_effect=OSError("NVMe status")):
+            with self.assertRaisesRegex(OSError, "NVMe status"):
+                backend._read_group(*plan, 0, True)
+        mirror.run.assert_not_called()
+        mirror.run.side_effect = RuntimeError("stream error")
+        with self.assertRaisesRegex(RuntimeError, "stream error"):
+            backend._read_group(*plan, 0, True)
+        backend._event.assert_not_called()
+        self.assertEqual(backend._stage.used, 0)
+
+    def test_mirror_mode_rejected_before_open(self):
+        for mode in (None, True, "other"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "mirror_mode"):
+                self.backend(mirror_mode=mode)
+        self.hcu.assert_not_called()
+        self.host.assert_not_called()
+
+    def test_default_skips_kernel_mirror(self):
+        with patch.object(direct, "KernelMirror", side_effect=NotImplementedError("old")) as ctor:
+            self.read(self.seed())
+            ctor.assert_not_called()
+        self.scatter.crc32.assert_called_once()
+
+    def test_kernel_mirror_unsupported_library(self):
+        with patch.object(direct, "KernelMirror", side_effect=NotImplementedError("old")):
+            with self.assertLogs("mflashkv.hicache_direct", "WARNING"):
+                self.read(self.seed(mirror_mode="kernel", verify_crc=True))
+        self.scatter.crc32.assert_called_once()
+
+    def test_kernel_mirror_and_prelaunch_fallback(self):
+        mirror = Mock()
+
+        def publish(data, pages, expected, *, verify_crc):
+            self.assertIs(verify_crc, True)
+            self.assertEqual(len(pages), 6)
+            for target, start, offset, width, stride in pages:
+                self.assertLessEqual(width, stride)
+                target.view(torch.uint8).view(-1)[start:start + width].copy_(
+                    data[offset:offset + width])
+            return list(expected)
+
+        mirror.run.side_effect = publish
+        with patch.object(direct, "KernelMirror", return_value=mirror):
+            backend = self.seed(mirror_mode="kernel")
+        self.read(backend)
+        self.scatter.crc32.assert_not_called()
+        mirror.run.side_effect = None
+        mirror.run.return_value = None
+        for pool in self.pools.values():
+            pool.kv_buffer.fill_(0xEF)
+        self.read(backend)
+        self.scatter.crc32.assert_called_once()
+        backend.close()
+        backend.close()
+        mirror.close.assert_called_once()
+
+    def test_kernel_mirror_failed_open_cleanup(self):
+        mirror = Mock()
+        self.hcu.side_effect = OSError("open failed")
+        with patch.object(direct, "KernelMirror", return_value=mirror):
+            with self.assertRaisesRegex(OSError, "open failed"):
+                self.backend(mirror_mode="kernel")
+        mirror.close.assert_called_once()
+
+    def test_kernel_mirror_bad_crc_retries_on_writer(self):
+        mirror = Mock()
+        mirror.run.return_value = [-1] * 6
+        with patch.object(direct, "KernelMirror", return_value=mirror):
+            backend = self.seed(mirror_mode="kernel", verify_crc=True)
+        with self.assertLogs("mflashkv.hicache_direct", "ERROR") as logs:
+            self.read(backend)
+        self.assertIn("CRC mismatch", logs.output[0])
+        self.scatter.crc32.assert_not_called()
+        self.assertEqual(self.queue.read_into.call_count, 6)
+        self.assertEqual(backend._stage.used, 0)
 
     def test_qid_conflict_rejected_before_open(self):
         for qid in (1, 2):

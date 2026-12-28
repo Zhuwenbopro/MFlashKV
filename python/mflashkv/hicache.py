@@ -114,6 +114,8 @@ class MFlashKVStorage(HiCacheStorage):
         self._metrics = None
         path = cfg.get("metrics_file")
         if path:
+            if dp_size > 1 and active is None and "stripe_members" in cfg and "{rank}" not in path:
+                raise ValueError("striped multi-DP metrics_file needs {rank}")
             path = path.format(rank=self.rank)
         self._storage = None
         self._blocks = 0
@@ -126,7 +128,11 @@ class MFlashKVStorage(HiCacheStorage):
                     "qid": cfg.get("qid", 2),
                     "writable": True,
                 }
-                if "socket_path" in cfg:
+                if "stripe_members" in cfg:
+                    from .stripe import StripeStorage
+
+                    storage = StripeStorage(cfg, rank=self.rank)
+                elif "socket_path" in cfg:
                     from .proxy import ProxyStorage
 
                     if not cfg["socket_path"]:
@@ -171,6 +177,9 @@ class MFlashKVStorage(HiCacheStorage):
         with self._lock:
             self._pages.clear()
             self._free = [(self._start, self._capacity)]
+            storage = getattr(self, "_storage", None)
+            if storage is not None and hasattr(storage, "reset_layout"):
+                storage.reset_layout()
         return True
 
     def close(self):
@@ -293,7 +302,7 @@ class MFlashKVStorage(HiCacheStorage):
         target.reshape(-1).view(torch.uint8).copy_(data)
         return target
 
-    def _record(self, op, name, pages, hits, size, start, before):
+    def _record(self, op, name, pages, hits, size, start, before, **details):
         if self._metrics is None:
             return
         row = {
@@ -305,6 +314,7 @@ class MFlashKVStorage(HiCacheStorage):
             "bytes": size,
             "blocks": self._blocks - before,
             "elapsed_ms": (time.perf_counter() - start) * 1000,
+            **details,
         }
         try:
             self._metrics.write(json.dumps(row) + "\n")
@@ -401,6 +411,11 @@ class MFlashKVStorage(HiCacheStorage):
                 )
             restored = sorted(valid)
             count = restored[-1] if restored else 0
+            # Discovery and transfer run on different controller threads.
+            # Refresh only the jointly restorable prefix. A cancelled lookup
+            # has no release callback, so these entries must remain evictable.
+            for key in keys[:count]:
+                self._pages.move_to_end(key)
             self._record("exists", PoolName.KV, len(keys), count, 0, start, before)
             return PoolTransferResult(count, boundaries, restored)
 

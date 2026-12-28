@@ -158,6 +158,24 @@ __global__ void crc_kernel(const Job* jobs, u32 count, const CrcTables* table, u
         atomicXor(output + page, shift_bytes(*table, crc, suffix));
     }
 }
+
+__global__ void unpack_jobs(const Job* mapped, Job* copy_jobs, Job* crc_jobs,
+                            u32* results, u32 count) {
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        copy_jobs[i] = mapped[2 * i];
+        if (crc_jobs) {
+            crc_jobs[i] = mapped[2 * i + 1];
+            results[i] = 0;
+        }
+    }
+}
+
+__global__ void publish_crc(u32* mapped, const u32* results, u32 count) {
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        mapped[i] = results[i];
+}
 } // namespace
 
 extern "C" size_t mf_scatter_tables(void* host) {
@@ -186,4 +204,80 @@ extern "C" int mf_scatter_crc32(const void* rows, u32 count, u32 tiles,
                        static_cast<const Job*>(rows), count,
                        static_cast<const CrcTables*>(table), static_cast<u32*>(output));
     return hipGetLastError();
+}
+
+
+// Only this library-owned buffer is mapped. The device never sees addresses
+// of the caller's HiCache DDR pages, which may be ordinary pageable memory.
+extern "C" int mf_scatter_mirror_alloc(size_t bytes, void** host, void** mapped) {
+    if (!bytes || !host || !mapped || host == mapped)
+        return hipErrorInvalidValue;
+    *host = *mapped = nullptr;
+    auto rc = hipHostMalloc(host, bytes, hipHostMallocMapped | hipHostMallocCoherent);
+    if (rc != hipSuccess)
+        return rc;
+    rc = hipHostGetDevicePointer(mapped, *host, 0);
+    if (rc != hipSuccess || !*mapped) {
+        hipHostFree(*host);
+        *host = *mapped = nullptr;
+        return rc == hipSuccess ? hipErrorInvalidValue : rc;
+    }
+    return hipSuccess;
+}
+
+extern "C" int mf_scatter_mirror_free(void* host) {
+    return hipHostFree(host);
+}
+
+// The scratch buffers are owned by a single, serialized Mirror. The device
+// reads one compact list from mapped host memory; copy and CRC descriptors
+// then reside in HBM. CRC outputs are reduced in HBM, never atomically on DDR.
+extern "C" int mf_scatter_mirror(void* mapped, void* scratch, u32 capacity, u32 count,
+                                 u32 copy_tiles, u32 crc_tiles, const void* table, hipStream_t stream) {
+    if (!mapped || !scratch || !count || count > capacity || capacity > (1u << 20) ||
+        !copy_tiles || !crc_tiles || !table || !stream)
+        return hipErrorInvalidValue;
+    auto* host = static_cast<Job*>(mapped);
+    auto* copies = static_cast<Job*>(scratch);
+    auto* checks = copies + capacity;
+    auto* results = reinterpret_cast<u32*>(checks + capacity);
+    auto* published = reinterpret_cast<u32*>(host + 2 * capacity);
+    const unsigned int groups = (count + 127) / 128;
+    unpack_jobs<<<groups, 128, 0, stream>>>(host, copies, checks, results, count);
+    hipError_t rc = hipGetLastError();
+    if (rc == hipSuccess) {
+        copy_kernel<<<copy_tiles, 256, 0, stream>>>(copies, count);
+        rc = hipGetLastError();
+    }
+    if (rc == hipSuccess) {
+        crc_kernel<<<crc_tiles, kLanes, 0, stream>>>(checks, count,
+            static_cast<const CrcTables*>(table), results);
+        rc = hipGetLastError();
+    }
+    if (rc == hipSuccess) {
+        publish_crc<<<groups, 128, 0, stream>>>(published, results, count);
+        rc = hipGetLastError();
+    }
+    // Drain on every exit after launch so host slots cannot be recycled early.
+    const hipError_t done = hipStreamSynchronize(stream);
+    return done == hipSuccess ? rc : done;
+}
+
+// Separate entry point preserves the checked ABI and permits feature detection.
+// Copy descriptors keep the same stride. No CRC descriptor or result is accessed.
+extern "C" int mf_scatter_mirror_copy(const void* mapped, void* scratch, u32 capacity,
+                                      u32 count, u32 copy_tiles, hipStream_t stream) {
+    if (!mapped || !scratch || !count || count > capacity || capacity > (1u << 20) ||
+        !copy_tiles || !stream)
+        return hipErrorInvalidValue;
+    auto* copies = static_cast<Job*>(scratch);
+    unpack_jobs<<<(count + 127) / 128, 128, 0, stream>>>(
+        static_cast<const Job*>(mapped), copies, nullptr, nullptr, count);
+    hipError_t rc = hipGetLastError();
+    if (rc == hipSuccess) {
+        copy_kernel<<<copy_tiles, 256, 0, stream>>>(copies, count);
+        rc = hipGetLastError();
+    }
+    const hipError_t done = hipStreamSynchronize(stream);
+    return done == hipSuccess ? rc : done;
 }

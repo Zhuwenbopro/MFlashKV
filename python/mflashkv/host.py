@@ -3,6 +3,7 @@
 import ctypes as C
 import os
 import threading
+from array import array
 from pathlib import Path
 
 import torch
@@ -17,6 +18,10 @@ def _load_library(path):
         C.c_char_p, u32, u32, u64, u64, C.c_int, u32, C.POINTER(ptr)
     ]
     lib.mf_host_io.argtypes = [ptr, ptr, u64, u64, C.POINTER(u64), C.c_int]
+    if hasattr(lib, "mf_host_read_pages_scatter"):
+        lib.mf_host_read_pages_scatter.argtypes = [
+            ptr, ptr, u64, C.POINTER(u64), C.POINTER(u64), u64
+        ]
     lib.mf_host_close.argtypes = [C.POINTER(ptr)]
     # Older libraries still support the default per-command FUA path.
     if hasattr(lib, "mf_host_write_normal"):
@@ -46,6 +51,14 @@ def _size(tensor, write):
     if not size or size % BLOCK_BYTES:
         raise ValueError("tensor size must be a positive multiple of 4096 bytes")
     return size
+
+
+def _indices(values, limit):
+    for value in values:
+        if type(value) is not int or not 0 <= value < limit:
+            raise ValueError("invalid 4 KiB block index")
+    # Build a dense uint64 buffer without one ctypes assignment per entry.
+    return (C.c_uint64 * len(values)).from_buffer(array("Q", values))
 
 
 class HostStorage:
@@ -152,6 +165,37 @@ class HostStorage:
     def read_pages_into(self, tensor, offsets):
         """Read relative blocks in the requested order, allowing repeated offsets."""
         self._io(tensor, 0, write=False, offsets=tuple(offsets))
+        return tensor
+
+    def read_pages_scatter(self, tensor, offsets, destinations):
+        """Read relative SSD blocks into selected 4 KiB blocks of a CPU tensor.
+
+        Source blocks can repeat. Destination indices must be unique. Different
+        handles may fill the same tensor concurrently only if their destination
+        sets are disjoint. Wait for all handles before consuming or recycling it.
+        Discard the result of the whole batch if any handle fails.
+        """
+        self._check_owner()
+        offsets, destinations = tuple(offsets), tuple(destinations)
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("HostStorage is closed")
+            size = _size(tensor, write=False)
+            n = len(offsets)
+            if n != len(destinations) or n > size // BLOCK_BYTES:
+                raise ValueError("expected one distinct destination per source block")
+            if not n:
+                return tensor
+            if not hasattr(self._lib, "mf_host_read_pages_scatter"):
+                raise RuntimeError("read_pages_scatter requires an updated MFlashKV host library")
+            pages = _indices(offsets, self._count)
+            targets = _indices(destinations, size // BLOCK_BYTES)
+            if len(set(destinations)) != n:
+                raise ValueError("duplicate scatter destination")
+            torch.autograd.graph.increment_version(tensor)
+            _check("scatter read", self._lib.mf_host_read_pages_scatter(
+                self._handle, tensor.data_ptr(), size, pages, targets, n
+            ))
         return tensor
 
     def close(self):

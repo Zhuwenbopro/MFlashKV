@@ -9,6 +9,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <memory>
+#include <new>
 
 namespace mflashkv::host {
 
@@ -58,12 +60,47 @@ struct Queue {
         } else if (offset >= count || n > count - offset) {
             return -ERANGE;
         }
+        return issue(data, n, offset, pages, nullptr, write, bells, fua);
+    }
 
+    template <class Bells>
+    int read_scatter(void* data, uint64_t bytes, const uint64_t* pages,
+                     const uint64_t* destinations, uint64_t n, Bells& bells)
+    {
+        if (poisoned) return -EIO;
+        if (!data || !bytes || bytes > SIZE_MAX || bytes % kBlockBytes) return -EINVAL;
+        if (!n) return 0;
+        if (!pages || !destinations) return -EINVAL;
+        const uint64_t capacity = bytes / kBlockBytes;
+        if (n > capacity) return -ERANGE;
+        // Validate the complete batch before ringing the first doorbell.
+        // Ordered stripe destinations need no scratch allocation or sort.
+        bool ordered = true;
+        for (uint64_t i = 0; i < n; ++i) {
+            if (pages[i] >= count || destinations[i] >= capacity) return -ERANGE;
+            if (i && destinations[i] <= destinations[i - 1]) ordered = false;
+        }
+        if (!ordered) {
+            std::unique_ptr<uint64_t[]> sorted(new (std::nothrow) uint64_t[n]);
+            if (!sorted) return -ENOMEM;
+            std::copy_n(destinations, n, sorted.get());
+            std::sort(sorted.get(), sorted.get() + n);
+            if (std::adjacent_find(sorted.get(), sorted.get() + n) != sorted.get() + n)
+                return -EINVAL;
+        }
+        return issue(data, n, 0, pages, destinations, false, bells, false);
+    }
+
+private:
+    template <class Bells>
+    int issue(void* data, uint64_t n, uint64_t offset, const uint64_t* pages,
+              const uint64_t* destinations, bool write, Bells& bells, bool fua)
+    {
         auto* buffer = static_cast<uint8_t*>(data);
         for (uint64_t done = 0; done < n;) {
             const uint32_t wave = std::min<uint64_t>(n - done, ep.depth - 1);
             const size_t size = wave * kBlockBytes;
-            if (write) std::memcpy(pool, buffer, size);
+            if (write) std::memcpy(pool, buffer + done * kBlockBytes, size);
             for (uint32_t i = 0; i < wave; ++i) {
                 const uint64_t block = first + (pages ? pages[done + i] : offset + done + i);
                 nvme::Command cmd{};
@@ -75,13 +112,27 @@ struct Queue {
             }
             const int rc = submit_and_drain(wave, bells);
             if (rc) return rc;
-            if (!write) std::memcpy(buffer, pool, size);
-            buffer += size;
+            if (destinations) {
+                // Staging slots follow submission order even for out-of-order
+                // completions. Copy contiguous runs (e.g. 16 pages per stripe).
+                for (uint32_t begin = 0; begin < wave;) {
+                    uint32_t end = begin + 1;
+                    while (end < wave &&
+                           destinations[done + end] == destinations[done + end - 1] + 1)
+                        ++end;
+                    std::memcpy(buffer + destinations[done + begin] * kBlockBytes,
+                                pool + begin * kBlockBytes, (end - begin) * kBlockBytes);
+                    begin = end;
+                }
+            } else if (!write) {
+                std::memcpy(buffer + done * kBlockBytes, pool, size);
+            }
             done += wave;
         }
         return 0;
     }
 
+public:
     template <class Bells>
     int flush(Bells& bells)
     {

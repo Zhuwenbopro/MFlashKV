@@ -15,7 +15,11 @@ $(BUILD)/libmflashkv_host.so: host.cc | $(BUILD)
 $(BUILD)/test_host_queue: $(ROOT)/tests/host/queue.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
-test: all $(BUILD)/test_host_queue
+$(BUILD)/test_host_scatter: $(ROOT)/tests/host/scatter.cpp | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $(LDFLAGS) $< $(LDLIBS) -o $@
+
+test: all $(BUILD)/test_host_queue $(BUILD)/test_host_scatter
 	$(BUILD)/test_host_queue
+	$(BUILD)/test_host_scatter
 
 -include $(BUILD)/*.d

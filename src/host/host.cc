@@ -133,6 +133,17 @@ extern "C" int mf_host_io(void* opaque, void* data, uint64_t bytes, uint64_t off
     return handle->queue.transfer(data, bytes, offset, pages, write, handle->bells);
 }
 
+// bytes describes the full destination tensor, n only this queue's reads.
+extern "C" int mf_host_read_pages_scatter(void* opaque, void* data, uint64_t bytes,
+                                          const uint64_t* pages, const uint64_t* destinations,
+                                          uint64_t n)
+{
+    auto* handle = static_cast<Handle*>(opaque);
+    if (!handle) return -EINVAL;
+    if (getpid() != handle->owner) return -ECHILD;
+    return handle->queue.read_scatter(data, bytes, pages, destinations, n, handle->bells);
+}
+
 // Keep the existing mf_host_io write path unconditionally FUA.
 extern "C" int mf_host_write_normal(void* opaque, void* data, uint64_t bytes, uint64_t offset)
 {

@@ -7,7 +7,7 @@ import zlib
 
 import torch
 
-from mflashkv.scatter import Scatter
+from mflashkv.scatter import CRC_SKIPPED, KernelMirror, Scatter
 
 
 def check(condition, message):
@@ -79,6 +79,63 @@ def check_stream(op, cpu, device):
     del scratch
 
 
+def check_mirror(op, device):
+    # Include both pageable and pinned DDR, unaligned rows and nonzero padding.
+    widths = (1, 255, 4096, 4121, 16383, 16384, 16385, 786432)
+    mirror = KernelMirror(op, 16 << 20)
+    try:
+        for repeat in range(3):
+            with torch.cuda.stream(torch.cuda.Stream(device=device)):
+                pages, targets = [], []
+                size = 0
+                for i, width in enumerate(widths):
+                    stride = (width + 4095) & ~4095
+                    dst = torch.full((9 * width,), 0xA7, device="cpu", dtype=torch.uint8,
+                                     pin_memory=bool(i % 2))
+                    targets.append((dst, dst.clone()))
+                    for row in ([5, 1, 7] if repeat % 2 == 0 else [6, 2, 3, 4]):
+                        pages.append((dst, row * width, size, width, stride))
+                        size += stride
+                cpu = torch.randint(1, 256, (size,), dtype=torch.uint8, device="cpu",
+                                    generator=torch.Generator().manual_seed(43 + repeat))
+                view = memoryview(cpu.numpy())
+                gpu = cpu.to(device)
+                crcs = [zlib.crc32(view[src:src + n]) for _, _, src, _, n in pages]
+                # A failure in the last page must not publish a prefix.
+                bad = crcs[:-1] + [crcs[-1] ^ 1]
+                check(mirror.run(gpu, pages, bad) == crcs, "incorrect CRC on rejection")
+                check(all(torch.equal(a, b) for a, b in targets), "published bad mirror")
+                check(mirror.run(gpu, pages, crcs) == crcs, "incorrect CRC on success")
+                by_id = {id(dst): ref for dst, ref in targets}
+                for dst, start, src, width, _ in pages:
+                    by_id[id(dst)][start:start + width] = cpu[src:src + width]
+                check(all(torch.equal(a, b) for a, b in targets), "bad row or guard")
+                # Poison both the published and HBM result arrays. Copy-only
+                # must not reset, reduce or publish CRC, even with stale values.
+                for a, _ in targets:
+                    a.fill_(0xA7)
+                n = len(pages)
+                mirror._results[:n] = [0xA5A5A5A5] * n
+                crc_area = mirror._scratch.narrow(0, 64 * mirror._capacity, 4 * n)
+                crc_area.fill_(0x5A)
+                result = mirror.run(gpu, pages, bad, verify_crc=False)
+                check(result is CRC_SKIPPED, "copy-only entry point unavailable")
+                check(mirror._results[:n] == [0xA5A5A5A5] * n, "CRC results published")
+                check(crc_area.eq(0x5A).all().item(), "HBM CRC results modified")
+                check(all(torch.equal(a, b) for a, b in targets), "bad unchecked copy")
+                rejected(lambda: mirror.run(gpu, pages, crcs, verify_crc=0))
+                dst = torch.full((8192,), 0xA7, device="cpu", dtype=torch.uint8)
+                first = (dst, 0, 0, 4096, 4096)
+                for start in (-1, 0, 2, 4097):
+                    second = (dst, start, 4096, 4096, 4096)
+                    rejected(lambda: mirror.run(gpu[:8192], [first, second], [0, 0]))
+                    rejected(lambda: mirror.run(gpu[:8192], [first, second], [0, 0], verify_crc=False))
+                check(dst.eq(0xA7).all().item(), "invalid rows were written")
+    finally:
+        mirror.close()
+        mirror.close()
+
+
 def measure(op, gpu, pages, length, iterations):
     out = torch.empty_like(gpu[:pages * length])
     reads = [(gpu, i * length, length) for i in range(pages)]
@@ -119,6 +176,7 @@ def main():
         checked = check_crc(op, cpu, gpu)
         check_copies(op, cpu, gpu)
         check_stream(op, cpu, device)
+        check_mirror(op, device)
         timings = measure(op, gpu, args.pages, args.page_bytes, args.iterations)
     print(json.dumps(dict(result="PASS", crc_pages_checked=checked, pages=args.pages,
                           page_bytes=args.page_bytes, **timings)), flush=True)

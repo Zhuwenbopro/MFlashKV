@@ -38,12 +38,18 @@ $(BUILD)/libmflashkv_c4.so: hisparse_c4.hip hisparse_c4.hpp Makefile | $(BUILD)
 .PHONY: torch-bridge
 ifeq ($(LOCAL_ONLY),1)
 torch-bridge: $(BUILD)/libmflashkv_torch.so
-$(BUILD)/libmflashkv_torch.so: $(BUILD)/torch_bridge.o $(BUILD)/libmflashkv_hcu.a
+$(BUILD)/libmflashkv_torch.so: $(BUILD)/torch_bridge.o $(BUILD)/metadata_xfer.o $(BUILD)/libmflashkv_hcu.a
 	$(HIPCC) $(HIPFLAGS) -shared $(LDFLAGS) $^ $(HOST_LIBS) $(LDLIBS) -o $@
 else
 torch-bridge:
 	$(MAKE) LOCAL_ONLY=1 torch-bridge
 endif
+# Explicit HCU test. Only HIP allocations, no target device or storage access.
+.PHONY: test-torch-metadata
+test-torch-metadata: $(BUILD)/torch_metadata
+	timeout 60 $<
+$(BUILD)/torch_metadata: $(ROOT)/tests/hcu/torch_metadata.hip $(BUILD)/metadata_xfer.o Makefile
+	$(HIPCC) -x hip $(CPPFLAGS) $(CXXFLAGS) $(HIPFLAGS) $< -x none $(BUILD)/metadata_xfer.o $(LDFLAGS) $(HOST_LIBS) -o $@
 # Build only. The opt-in test requires an HBM target and a known zero-filled window.
 .PHONY: read-hbm-mq
 read-hbm-mq: $(BUILD)/read_hbm_mq
@@ -91,6 +97,8 @@ test: | $(BUILD)
 	$(BUILD)/write_plan
 	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/torch_read.cpp -o $(BUILD)/torch_read
 	$(BUILD)/torch_read
+	$(CXX) $(TESTFLAGS) -DMFLASHKV_CPU_TEST $(ROOT)/tests/hcu/torch_striped.cpp -o $(BUILD)/torch_striped
+	$(BUILD)/torch_striped
 	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/hisparse_c4.cpp -o $(BUILD)/hisparse_c4_test
 	$(BUILD)/hisparse_c4_test
 	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/hbm_owner.cpp -o $(BUILD)/hbm_owner

@@ -3,6 +3,7 @@
 import ctypes as C
 import os
 import threading
+from contextlib import ExitStack
 from pathlib import Path
 
 import torch
@@ -31,8 +32,14 @@ def _load_library(path):
     lib.mf_torch_open.argtypes = [
         C.c_char_p, C.c_int, u32, u32, u64, u64, C.POINTER(ptr)
     ]
+    if hasattr(lib, "mf_torch_open_kernel_metadata"):
+        lib.mf_torch_open_kernel_metadata.argtypes = lib.mf_torch_open.argtypes
     lib.mf_torch_io.argtypes = [ptr, ptr, u64, u64, ptr, C.c_int]
     lib.mf_torch_read.argtypes = [ptr, ptr, u64, u64, C.POINTER(u64), ptr, C.c_int]
+    if hasattr(lib, "mf_torch_read_striped"):
+        lib.mf_torch_read_striped.argtypes = [
+            C.POINTER(ptr), u32, ptr, u64, C.POINTER(u64), u64, ptr, C.c_int
+        ]
     lib.mf_torch_close.argtypes = [C.POINTER(ptr)]
     lib.mf_torch_last_error.argtypes = []
     lib.mf_torch_last_error.restype = C.c_char_p
@@ -81,17 +88,22 @@ class HcuStorage:
     Read modes are "batch" (synchronous waves), "window" (sliding window)
     and "shuffled" (sliding window with reordered requests, the default).
     Reordering never changes the destination page of a request.
+    metadata_mode="kernel" stages read descriptors and status via small HIP
+    kernels and one coherent pinned workspace per queue. The default "copy"
+    uses HIP copies. Writes always use the original copy path.
     """
 
     def __init__(self, *, library, device, first_block, block_count,
                  index=0, qid=1, writable=False, target="/dev/mflashkv_target",
-                 read_mode="shuffled"):
+                 read_mode="shuffled", metadata_mode="copy"):
         self._device = _integer("device", device, maximum=(1 << 31) - 1)
-        _integer("index", index, maximum=(1 << 32) - 1)
+        self._index = _integer("index", index, maximum=(1 << 32) - 1)
         _integer("qid", qid, 1, (1 << 32) - 1)
         _integer("first_block", first_block)
         self._count = _integer("block_count", block_count, 1, _U64_MAX - first_block)
         self._read_mode = _read_mode(read_mode)
+        if not isinstance(metadata_mode, str) or metadata_mode not in ("copy", "kernel"):
+            raise ValueError("metadata_mode must be 'copy' or 'kernel'")
         if type(writable) is not bool:
             raise TypeError("writable must be bool")
         path = os.fsencode(target)
@@ -99,14 +111,20 @@ class HcuStorage:
             raise ValueError("invalid target path")
         if not torch.version.hip:
             raise RuntimeError("HcuStorage requires a HIP build of PyTorch")
+        self._target = path
         self._writable = writable
         self._lib = _load_library(library)
+        open_queue = self._lib.mf_torch_open
+        if metadata_mode == "kernel":
+            open_queue = getattr(self._lib, "mf_torch_open_kernel_metadata", None)
+            if open_queue is None:
+                raise RuntimeError("kernel metadata requires an updated MFlashKV torch library")
         self._handle = C.c_void_p()
         self._lock = threading.Lock()
         self._pid = os.getpid()
         with torch.cuda.device(device):
             _check_capture()
-            rc = self._lib.mf_torch_open(
+            rc = open_queue(
                 path, device, index, qid, first_block, block_count, C.byref(self._handle)
             )
             if rc and self._handle:
@@ -167,6 +185,56 @@ class HcuStorage:
         default for this call only. Discard the entire output on I/O failure.
         """
         self._io(tensor, 0, write=False, offsets=tuple(offsets), read_mode=read_mode)
+        return tensor
+
+    def read_striped_into(self, tensor, offsets, *, peers, stripe_blocks=16):
+        """Read logical 4 KiB pages striped over four SSDs directly into tensor.
+
+        Pass the four open queues in stripe order with self first. They must
+        share one HCU, native library and target. Each disk's local offsets
+        start at its own first_block. The first queue selects the read mode.
+        Each queue uses its own metadata_mode.
+        Repeated offsets are allowed. Discard the whole tensor on I/O failure.
+        """
+        peers = tuple(peers)
+        if len(peers) != 4 or peers[0] is not self or not all(isinstance(p, HcuStorage) for p in peers):
+            raise ValueError("expected four HcuStorage peers in stripe order with self first")
+        for peer in peers:
+            peer._check_owner()
+            if (peer._device != self._device or peer._target != self._target
+                    or peer._lib._handle != self._lib._handle):
+                raise ValueError("stripe peers must share one HCU, target and library")
+        if len({p._index for p in peers}) != len(peers):
+            raise ValueError("stripe peers must use distinct SSD indices")
+        if not hasattr(self._lib, "mf_torch_read_striped"):
+            raise RuntimeError("striped reads require an updated MFlashKV torch library")
+        stripe = _integer("stripe_blocks", stripe_blocks, 1)
+        offsets = tuple(offsets)
+        # A canonical lock order also works for overlapping groups with a
+        # different stripe order. Never consume a user iterator under a lock.
+        with ExitStack() as stack:
+            for peer in sorted(peers, key=id):
+                stack.enter_context(peer._lock)
+            if any(not p._handle for p in peers):
+                raise RuntimeError("a stripe peer is closed")
+            size = _validate_tensor(tensor, self._device, 0, None, write=False)
+            if len(offsets) != size // BLOCK_BYTES:
+                raise ValueError("expected one offset per 4096 bytes of output")
+            for page in offsets:
+                _integer("page offset", page)
+                line, within = divmod(page, stripe)
+                if line // 4 * stripe + within >= peers[line % 4]._count:
+                    raise ValueError("logical page outside striped SSD extents")
+            handles = (C.c_void_p * 4)(*(p._handle.value for p in peers))
+            pages = (C.c_uint64 * len(offsets))(*offsets)
+            with torch.cuda.device(self._device):
+                _check_capture()
+                stream = torch.cuda.current_stream(self._device).cuda_stream
+                ptr = tensor.data_ptr()
+                torch.autograd.graph.increment_version(tensor)
+                _check(self._lib, self._lib.mf_torch_read_striped(
+                    handles, len(peers), ptr, size, pages, stripe, stream, self._read_mode
+                ))
         return tensor
 
     def close(self):
