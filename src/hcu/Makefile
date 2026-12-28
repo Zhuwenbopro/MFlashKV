@@ -25,6 +25,15 @@ EXAMPLES := $(addprefix $(BUILD)/,read write local_latency)
 
 .PHONY: all test
 all: $(BUILD)/libmflashkv_hcu.a $(EXAMPLES)
+
+# Optional PyTorch helpers. Neither target opens an SSD.
+.PHONY: hicache-scatter hisparse-c4
+hicache-scatter: $(BUILD)/libmflashkv_scatter.so
+hisparse-c4: $(BUILD)/libmflashkv_c4.so
+$(BUILD)/libmflashkv_scatter.so: hicache_scatter.hip Makefile | $(BUILD)
+	$(HIPCC) -std=c++17 -O3 -fPIC $(HIPFLAGS) -shared $(LDFLAGS) $< -o $@
+$(BUILD)/libmflashkv_c4.so: hisparse_c4.hip hisparse_c4.hpp Makefile | $(BUILD)
+	$(HIPCC) -std=c++17 -O3 -fPIC $(HIPFLAGS) -shared $(LDFLAGS) $< -o $@
 # Optional local-only, synchronous C ABI for PyTorch. No libtorch build dependency.
 .PHONY: torch-bridge
 ifeq ($(LOCAL_ONLY),1)
@@ -80,6 +89,10 @@ test: | $(BUILD)
 	timeout 60 $(BUILD)/queues
 	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/write_plan.cpp -o $(BUILD)/write_plan
 	$(BUILD)/write_plan
+	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/torch_read.cpp -o $(BUILD)/torch_read
+	$(BUILD)/torch_read
+	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/hisparse_c4.cpp -o $(BUILD)/hisparse_c4_test
+	$(BUILD)/hisparse_c4_test
 	$(CXX) $(TESTFLAGS) $(ROOT)/tests/hcu/hbm_owner.cpp -o $(BUILD)/hbm_owner
 	timeout 10 $(BUILD)/hbm_owner
 	python3 -B $(ROOT)/tests/hcu/test_analyze_writes.py

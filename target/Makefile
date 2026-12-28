@@ -52,6 +52,13 @@ target_hbm_hip: target_hbm_hip.cc hcu_kfd_abi.h ../include/mflashkv/local_uapi.h
 	$(HIPCC) -std=c++17 -O2 -Wall -Wextra -I../include $(HBM_HIP_FLAGS) $< $(HBM_HIP_LIBS) -o $@
 target_hbm: target_hbm.c ../include/mflashkv/local_uapi.h ../include/mflashkv/target_uapi.h
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -I../include -I$(CUDA)/include $< -L$(CUDA)/lib64/stubs -lcuda -o $@
+.PHONY: test-local
+test-local:
+	@set -eu; bin=$$(mktemp); trap 'rm -f "$$bin"' EXIT; \
+	for mode in '' '-DMFLASHKV_HCU_KFD'; do \
+	    $(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I../include $$mode ../tests/target/local_queues.c -o "$$bin"; \
+	    "$$bin"; \
+	done
 clean:
 	$(MAKE) -C $(KDIR) ARCH=$(KERNEL_ARCH) M=$(CURDIR) clean
 	rm -f target_ctl target_hbm target_hbm_hip

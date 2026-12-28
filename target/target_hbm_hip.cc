@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
     sigemptyset(&action.sa_mask);
     sigaction(SIGINT, &action, nullptr);
     sigaction(SIGTERM, &action, nullptr);
-    // All QIDs of one controller share the same KFD owner process and file.
+    // All HBM QIDs of one controller share the same KFD owner process and file.
     // The HIP device and IPC allocation, however, are specific to each QID.
     {
         const char* device = std::getenv("MFLASHKV_TARGET_DEVICE");
@@ -142,13 +142,45 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "invalid initialized queue count: %u\n", request.initialized_qps);
             goto cleanup;
         }
-        if (argc == 3)
-            std::fill_n(queue_gpu, request.initialized_qps, single_gpu);
+        const unsigned int initialized = request.initialized_qps;
+        const bool select_all = argc == 3;
+        if (select_all)
+            std::fill_n(queue_gpu, initialized, single_gpu);
+        bool selected = false;
         for (unsigned int i = 0; i < MFLASHKV_QPS; ++i) {
-            if (queue_gpu[i] >= 0 && (i >= request.initialized_qps || queue_gpu[i] >= visible)) {
+            if (queue_gpu[i] < 0)
+                continue;
+            if (i >= initialized || queue_gpu[i] >= visible) {
                 std::fprintf(stderr, "unavailable GPU or QID: gpu=%d index=%d qid=%u\n", queue_gpu[i], index, i+1);
                 goto cleanup;
             }
+#ifdef MFLASHKV_HCU_KFD
+            // Validate the whole plan before binding anything. A partial bind
+            // would require STOP, which also affects the controller's DRAM users.
+            request.qid = i + 1;
+            if (i && ioctl(fd, MFLASHKV_QUERY, &request)) {
+                std::perror("query target QID");
+                goto cleanup;
+            }
+            const auto& ep = request.endpoint;
+            if (request.initialized_qps != initialized || ep.abi != MFLASHKV_ABI || ep.qid != i + 1) {
+                std::fprintf(stderr, "invalid target endpoint: index=%d qid=%u\n", index, i + 1);
+                goto cleanup;
+            }
+            if (select_all && ep.buffer_kind == MFLASHKV_BUFFER_DRAM) {
+                queue_gpu[i] = -1;
+                continue;
+            }
+            if (ep.buffer_kind != MFLASHKV_BUFFER_HBM) {
+                std::fprintf(stderr, "expected HBM queue: index=%d qid=%u\n", index, i + 1);
+                goto cleanup;
+            }
+#endif
+            selected = true;
+        }
+        if (!selected) {
+            std::fprintf(stderr, "no HBM queues on index=%d\n", index);
+            goto cleanup;
         }
     }
     for (unsigned int i = 0; i < MFLASHKV_QPS; i++)

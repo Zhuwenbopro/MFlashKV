@@ -3,6 +3,7 @@
 #define MFLASHKV_HCU_KFD
 #include <hip/hip_runtime.h>
 #include "../../target/hcu_kfd_abi.h"
+#include "../../target/queue_memory.h"
 #include <cassert>
 #include <cerrno>
 #include <csignal>
@@ -21,6 +22,7 @@
 
 static int gpu = -1, stop_calls, bind_error;
 static unsigned fail_qid;
+static unsigned initialized = 8, kinds[MFLASHKV_QPS];
 static bool opened, pinned;
 static std::string bindings(8, '-');
 static std::map<void*, int> allocations;
@@ -77,7 +79,8 @@ static int mock_close(int fd) {
 }
 static int mock_ioctl(int fd, unsigned long op, mflashkv_kfd_hbm* k) {
     assert(fd == 101 && opened && op == MFLASHKV_LOCAL_SET_KFD && k->index == 0);
-    assert(k->qid >= 1 && k->qid <= 8 && bindings[k->qid - 1] == '-');
+    assert(k->qid >= 1 && k->qid <= initialized && bindings[k->qid - 1] == '-');
+    assert(kinds[k->qid - 1] == MFLASHKV_BUFFER_HBM);
     assert(allocations.at(reinterpret_cast<void*>(k->va)) == gpu);
     assert(k->bus == 0xb0 + gpu && !k->devfn && !k->domain);
     assert(k->ipc.gpu_uuid[0] == gpu + 2 && k->ipc.ipc_handle[0] == gpu + 1);
@@ -93,8 +96,11 @@ static int mock_ioctl(int fd, unsigned long op, mflashkv_kfd_hbm* k) {
 static int mock_ioctl(int fd, unsigned long op, mflashkv_request* r) {
     assert(fd == 101 && opened && r->index == 0);
     if (op == MFLASHKV_QUERY) {
-        assert(r->qid >= 1 && r->qid <= 8);
-        r->initialized_qps = 8;
+        assert(r->qid >= 1 && r->qid <= initialized);
+        r->initialized_qps = initialized;
+        r->endpoint.abi = MFLASHKV_ABI;
+        r->endpoint.qid = r->qid;
+        r->endpoint.buffer_kind = kinds[r->qid - 1];
         return 0;
     }
     assert(op == MFLASHKV_STOP && pinned);
@@ -157,6 +163,7 @@ static void check(const char* args, int expected, const char* mapping = "-------
 }
 
 int main() {
+    assert(!mflashkv_queue_kinds(1, initialized, nullptr, 0, kinds));
     check("3 0", 0, "33333333");
     check("3 0 3 1", 0, "3-3-----");
     check("--multi 0 5:4 1:2 3:1 1:7", 0, "31-5--1-");
@@ -169,5 +176,24 @@ int main() {
     check("--multi 0 0:1", 1, "--------", 1, EBUSY);
     check("--multi 0 0:1", 1, "--------", 1, EIO);
     check("--multi 0 0:1 1:2 2:3", 1, "01------", 3, EIO);
+
+    const unsigned dram[] = {2, 4, 2};
+    assert(mflashkv_queue_kinds(1, initialized, dram, 3, kinds) == -EINVAL);
+    assert(mflashkv_queue_kinds(0, initialized, dram, 1, kinds) == -EINVAL);
+    for (unsigned invalid : {0u, 1u, initialized + 1})
+        assert(mflashkv_queue_kinds(1, initialized, &invalid, 1, kinds) == -EINVAL);
+    assert(!mflashkv_queue_kinds(1, initialized, dram, 2, kinds));
+    check("3 0", 0, "3-3-3333");
+    check("--multi 0 2:3 4:1", 0, "4-2-----");
+    initialized = 2;
+    assert(!mflashkv_queue_kinds(1, initialized, dram, 1, kinds));
+    assert(kinds[0] == MFLASHKV_BUFFER_HBM && kinds[1] == MFLASHKV_BUFFER_DRAM);
+    check("0 0 1", 0, "0-------");
+    check("--multi 0 4:1", 0, "4-------");
+    check("4 0", 0, "4-------");
+    check("4 0 2", 1);
+    check("--multi 0 4:1 2:2", 1); // Reject before the first KFD bind or STOP.
+    assert(!mflashkv_queue_kinds(0, initialized, nullptr, 0, kinds));
+    check("4 0", 1);
     std::puts("KFD owner CPU regression passed");
 }

@@ -11,6 +11,10 @@ HCU 后端以 4 KiB 为单位读写 NVMe SSD。每个 IoLink 对应一对独立�
 | `make hcu DEPTH=1024` | 构建本地和 RoCE 发起端、静态库及示例 |
 | `make hcu-local DEPTH=1024` | 构建只使用本地 SSD 的发起端和示例，免安装 verbs |
 | `make -C src/hcu torch-bridge LOCAL_ONLY=1 DEPTH=1024` | 构建 [PyTorch HCU Tensor 读写接口](docs/hcu-torch.md)，使用已配置的本地 HBM 队列 |
+| `make -C src/host test` | 构建 CPU Tensor 读写库并模拟 DRAM 队列，供 [SGLang HiCache 三级缓存](docs/hicache.md)使用 |
+| `make -C src/hcu LOCAL_ONLY=1 DEPTH=1024 torch-bridge hicache-scatter` | 构建 [DeepSeek V4 HiCache 直读](docs/hicache.md#direct-hbm-prefetch)及 HCU 校验和多层散写库 |
+| `make -C src/hcu LOCAL_ONLY=1 DEPTH=1024 hisparse-c4` | 构建 [HiSparse C4 缺页回填扩展](docs/hisparse-c4.md) |
+| `make -C target test-local` | 在 CPU 上校验单盘 HBM 和 DRAM 队列配置及访问限制，无需接管 SSD |
 | `make target TRANSPORT=local` | 构建本地 Target 模块和 target_ctl |
 | `make target TRANSPORT=verbs` | 构建带 RoCE 的 Target |
 | `make target-hbm-hcu TRANSPORT=local` | 构建本地 Target 和 HIP HBM 管理程序 |

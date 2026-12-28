@@ -1,4 +1,4 @@
-/* Per-SSD DRAM or imported GPU DMA-BUF + RC target. Offline lab SSDs.
+/* Per-QID DRAM or imported GPU memory + RC target. Offline lab SSDs.
  * No CPU per-I/O proxy. HBM ownership is tied to the importing file.
  * Device hot-unplug is not supported in this controlled experiment.
  */
@@ -36,6 +36,7 @@
 #include "mflashkv/target_uapi.h"
 #include "dma_slots.h"
 #include "nvme_qos.h"
+#include "queue_memory.h"
 #ifdef MFLASHKV_HCU_KFD
 #include <linux/sched/mm.h>
 #include <hycu_peer.h>
@@ -62,6 +63,11 @@ static bool vendor_allowed(unsigned short vendor)
 }
 static bool hbm;
 module_param(hbm,bool,0400);
+/* hbm controls controller-wide KFD fencing. Consult ep.buffer_kind for I/O. */
+static unsigned int dram_qids[MFLASHKV_QPS],ndram_qids;
+static unsigned int queue_kinds[MFLASHKV_QPS];
+module_param_array(dram_qids,uint,&ndram_qids,0400);
+MODULE_PARM_DESC(dram_qids,"Local KFD with hbm=1: DRAM QIDs on each SSD (2..queue_count, unique)");
 #if defined(MFLASHKV_TARGET_VERBS) || defined(MFLASHKV_TARGET_URMA)
 static char *hca;
 module_param(hca,charp,0400);
@@ -91,7 +97,7 @@ module_param(queue_depth,uint,0400);
 module_param_array(queue_depths,uint,&nqueue_depths,0400);
 MODULE_PARM_DESC(queue_depth,"Default NVMe I/O queue depth (256, 512, 1024 or 2048)");
 MODULE_PARM_DESC(queue_depths,"Per-QID depth overrides, starting at QID 1; zero uses default");
-MODULE_PARM_DESC(hbm,"Require imported GPU DMA-BUF I/O queues and payloads; no DRAM fallback");
+MODULE_PARM_DESC(hbm,"Use imported GPU queues and payloads except explicit dram_qids; no fallback");
 
 /* Opt-in controller arbitration. All QIDs receive an explicit non-Urgent
  * priority in WRR mode, including queues not used by the current client. */
@@ -397,8 +403,8 @@ static int nvme_start(struct kt_target *t,unsigned int index)
         q->ep.depth=qid_depth(j);
         q->ep.buffer_slots=q->ep.depth;q->ep.nsid=1;
         q->ep.db_stride=t->ep.db_stride;q->ep.lba_bytes=t->ep.lba_bytes;q->ep.ns_blocks=t->ep.ns_blocks;
-        q->ep.buffer_kind=hbm?MFLASHKV_BUFFER_HBM:MFLASHKV_BUFFER_DRAM;
-        if(hbm) {
+        q->ep.buffer_kind=queue_kinds[j];
+        if(q->ep.buffer_kind==MFLASHKV_BUFFER_HBM) {
             q->pool_bytes=MFLASHKV_DATA_BYTES;
         } else {
             const size_t sq_bytes=(size_t)q->ep.depth*64;
@@ -480,6 +486,7 @@ static int check_hbm_owner(struct file *owner,unsigned int index,unsigned int qi
     if(!hbm || index>=nbdfs || !qid || qid>queue_count)return -EINVAL;
     t=&targets[index][qid-1];
     if(!t->ssd || created[index]!=queue_count || !targets[index][0].running)return -ENODEV;
+    if(t->ep.buffer_kind!=MFLASHKV_BUFFER_HBM)return -EINVAL;
     for(i=0;i<queue_count;i++)
         if(targets[index][i].hbm_owner && targets[index][i].hbm_owner!=owner)return -EBUSY;
     if(t->state!=MFLASHKV_NVME_READY || t->hbm_buffer || t->hbm_owner)return -EBUSY;
@@ -542,7 +549,7 @@ fail:
 static int prepare_hbm_queue(struct kt_target *q,unsigned int index)
 {
     int ret;
-    if(!hbm)return 0; /* DRAM queues were created at controller startup. */
+    if(q->ep.buffer_kind==MFLASHKV_BUFFER_DRAM)return 0; /* Created at startup. */
     if(!q->hbm_owner)return -ENODATA;
 #ifdef MFLASHKV_HCU_KFD
     if(!kfd_live(&targets[index][0],q))return -ENODEV;
@@ -663,14 +670,9 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
     switch(cmd) {
     case MFLASHKV_QUERY: break;
 #ifdef MFLASHKV_TARGET_LOCAL
-    case MFLASHKV_LOCAL_QUERY: {
-        struct mflashkv_local_claim __user *query=(void __user *)arg;
-        if(hbm) {
-            if(!t->hbm_owner || !t->has_ipc){ret=-ENODATA;break;}
-            if(copy_to_user(query->ipc.gpu_uuid,t->ipc.gpu_uuid,sizeof(t->ipc.gpu_uuid)))ret=-EFAULT;
-        }
+    case MFLASHKV_LOCAL_QUERY:
+        ret=local_query(t,(void __user *)arg);
         break;
-    }
     case MFLASHKV_LOCAL_CLAIM:
         ret=local_claim(f,t,r->index,(void __user *)arg);
         break;
@@ -718,6 +720,11 @@ static int target_release(struct inode *inode,struct file *file)
             ret=target_stop(i);
             if(ret) {
                 unsigned int k;
+#ifdef MFLASHKV_HCU_KFD
+                /* No new claims (including DRAM) after loss of the KFD owner.
+                 * Existing clients must drain before a controller-wide STOP. */
+                atomic_set(&targets[i][0].faulted,1);
+#endif
                 /* A closed file pointer must never be kept as an owner token. */
                 for(k=0;k<queue_count;k++)if(targets[i][k].hbm_owner==file)
                     targets[i][k].hbm_owner=NULL;
@@ -761,7 +768,9 @@ static int __init target_init(void)
 #elif defined(MFLASHKV_TARGET_VERBS)
     if(gid_index < -1 || gid_index>255 || (hca || nssd_hcas)!=(gid_index>=0))return -EINVAL;
 #endif
-    if(!queue_count || queue_count>MFLASHKV_QPS || nqueue_depths>queue_count)return -EINVAL;
+    ret=mflashkv_queue_kinds(hbm,queue_count,dram_qids,ndram_qids,queue_kinds);
+    if(ret)return ret;
+    if(nqueue_depths>queue_count)return -EINVAL;
     if(!nbdfs || nbdfs!=nserials)return -EINVAL;
     for(i=0;i<nvendor_ids;i++)if(!vendor_ids[i] || vendor_ids[i]>0xfffe)return -EINVAL;
     if(!strcmp(arbitration,"wrr"))use_wrr=true;

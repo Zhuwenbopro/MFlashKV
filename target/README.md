@@ -51,6 +51,26 @@ build/hcu-local/gfx938/d1024/read_hbm_mq "$HCU_BDF" --read-zero-1g "$FIRST_4K_BL
 
 The test fills application pages and HBM slots with distinct nonzero values before each round. It checks both on the HCU and returns only status and counters. After the client exits, stop the owner with SIGTERM. It calls STOP and waits for the controller to quiesce before freeing HBM. Confirm successful shutdown before unloading the module and restoring the native driver. A revoked mapping or unverifiable release retains the module for recovery.
 
+#### HBM and DRAM queues on the same SSD
+
+For a local KFD build, use `hbm=1 queue_count=2 queue_depth=1024 dram_qids=2` to place QID 1 in HBM and QID 2 in host DRAM. Each queue has its own SQ, CQ and 4 KiB data slots. The comma-separated `dram_qids` list applies to every configured controller. Entries must be unique and in the range 2 through `queue_count`. The module rejects overrides without `hbm=1` or without KFD before taking over any SSD. Omitting the list preserves the uniform memory mode.
+
+On target index 0, check both QIDs and start the owner for QID 1 on visible HIP device 4.
+
+```sh
+target/target_ctl query 0 1
+target/target_ctl query 0 2
+target/target_hbm_hip --multi 0 4:1
+```
+
+Expect `buffer=hbm` and `buffer=dram`, respectively. The DRAM queue exists at startup, so both queries initially report `created_qps=1 initialized_qps=2`. The HBM queue is created when its client claims it. The equivalent single-device owner command is `target/target_hbm_hip 4 0 1`. Omitting the QID list selects all HBM queues. An explicitly requested DRAM queue fails validation before the first KFD binding.
+
+After `HBM READY`, each client uses a separate target file and checks `MFLASHKV_LOCAL_QUERY` before `MFLASHKV_LOCAL_CLAIM`. Only the HBM client gets an IPC handle. The DRAM client maps the queue and data regions described in [local_uapi.h](../include/mflashkv/local_uapi.h). Both clients map the doorbell region. A DRAM slot is temporary and can be reused after a completed I/O's payload has been consumed. Both queues access the same namespace, so coordinate write ranges and cache ownership between clients.
+
+Stop submissions on **both queues**, drain outstanding work and release all client mappings and files before signaling the owner. A closed client QID stays retired until controller reinitialization. KFD revocation affects the entire SSD. Treat incomplete operations on either path as failed and keep the owner alive until STOP succeeds.
+
+Run `make -C target test-local` for CPU-only queue policy, QUERY, CLAIM and mapping checks. `make test-hcu` also exercises mixed queue selection in the HIP owner.
+
 #### Multiple HCUs on one controller
 
 Run one owner per controller. All KFD registrations for that controller must share the same process and open target file. With `hbm=1 queue_count=8 queue_depth=1024` on an offline controller at target index 0, the following owner allocates one queue pair per visible HCU.

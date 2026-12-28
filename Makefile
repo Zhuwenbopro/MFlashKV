@@ -23,6 +23,8 @@ target-hbm-hip target-hbm-hcu:
 .PHONY: test-hcu test hcu-test
 test-hcu:
 	$(MAKE) -C src/hcu test
+	$(MAKE) -C src/host test
+	$(MAKE) -C target test-local
 
 # Keep the two existing aggregate checks. Archived builds live in legacy/.
 test hcu-test: test-hcu

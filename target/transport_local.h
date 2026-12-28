@@ -20,14 +20,36 @@ static unsigned long local_sqdb(struct kt_target *q)
     return NVME_REG_DBS + 2UL * q->ep.qid * q->ep.db_stride;
 }
 
+static bool local_missing_owner(const struct kt_target *q)
+{
+    return q->ep.buffer_kind == MFLASHKV_BUFFER_HBM && (!q->hbm_owner || !q->has_ipc);
+}
+
+static int local_query(struct kt_target *q, struct mflashkv_local_claim __user *out)
+{
+    if (local_missing_owner(q)) return -ENODATA;
+    /* DRAM QIDs have a zero UUID. Never export the IPC handle on QUERY. */
+    if (copy_to_user(out->ipc.gpu_uuid, q->ipc.gpu_uuid, sizeof(q->ipc.gpu_uuid)))
+        return -EFAULT;
+    return 0;
+}
+
 static int local_claim(struct file *file, struct kt_target *q, unsigned int index,
                        struct mflashkv_local_claim __user *out)
 {
     int ret;
+#ifdef MFLASHKV_HCU_KFD
+    unsigned int i;
+#endif
     if (file->private_data || q->state == MFLASHKV_PREPARED || q->state == MFLASHKV_CONNECTED)
         return -EBUSY;
     if (q->state != MFLASHKV_NVME_READY) return -ESTALE;
-    if (hbm && (!q->hbm_owner || !q->has_ipc)) return -ENODATA;
+    if (local_missing_owner(q)) return -ENODATA;
+#ifdef MFLASHKV_HCU_KFD
+    /* The owner must be able to STOP after all initiator files are closed. */
+    for (i = 0; i < queue_count; ++i)
+        if (targets[index][i].hbm_owner == file) return -EBUSY;
+#endif
     if (copy_to_user(&out->ipc, &q->ipc, sizeof(q->ipc))) return -EFAULT;
     ret = prepare_hbm_queue(q, index);
     if (ret) { q->state = MFLASHKV_FAULTED; return ret; }
@@ -65,7 +87,8 @@ static int local_mmap(struct file *file, struct vm_area_struct *vma)
         vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
         return vm_iomap_memory(vma, base, bytes);
     }
-    if (hbm) return -EINVAL; /* The owner exports GPU queues and slots through IPC. */
+    /* The owner exports GPU queues and slots through IPC. Only map DRAM here. */
+    if (q->ep.buffer_kind != MFLASHKV_BUFFER_DRAM) return -EINVAL;
     if (page == MFLASHKV_LOCAL_QUEUE_OFFSET >> PAGE_SHIFT) {
         if (bytes != q->queue_bytes) return -EINVAL;
         return insert_dram_pages(vma, addr, q->queues, bytes);
